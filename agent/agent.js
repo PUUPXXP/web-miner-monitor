@@ -508,59 +508,112 @@ async function selfUpdate(pkg = null) {
   if (IS_WINDOWS) {
     const script = path.join(dir, 'apply-update.ps1');
     const logOut = path.join(dir, 'logs', 'update.log');
-    const ps = `
-param()
-$ErrorActionPreference='Continue'
-$dir = '${dir.replace(/'/g, "''")}'
-$src = '${staged.src.replace(/'/g, "''")}'
-$staging = '${staged.staging.replace(/'/g, "''")}'
-$logFile = '${logOut.replace(/'/g, "''")}'
-$oldPid = ${process.pid}
-function Log($m) { Add-Content -Path $logFile -Value ("$(Get-Date -Format o) " + $m) -ErrorAction SilentlyContinue }
-Log "开始应用采集端更新（oldPid=$oldPid）"
-for ($i = 0; $i -lt 20; $i++) {
-  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 500
-}
-try {
-  New-Item -ItemType Directory -Force -Path (Join-Path $dir 'agent'), (Join-Path $dir 'shared') | Out-Null
-  Copy-Item -Recurse -Force (Join-Path $src 'agent\\*') (Join-Path $dir 'agent')
-  Copy-Item -Recurse -Force (Join-Path $src 'shared\\*') (Join-Path $dir 'shared')
-  Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue
-  Log "文件替换完成"
-} catch {
-  Log ("文件替换失败: " + $_.Exception.Message)
-}
-$task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue
-if ($task) {
-  Log "尝试通过计划任务重启 MinerMonitorAgent"
-  Start-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue
-  Start-Sleep -Seconds 3
-}
-$alive = Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction SilentlyContinue |
-  Where-Object { $_.ProcessId -ne $oldPid -and $_.CommandLine -match 'agent\\.js' }
-if (-not $alive) {
-  Log "计划任务未拉起新实例（可能受 MultipleInstances 限制），改用 Start-Process 直接拉起"
-  $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-  if (-not $node -and (Test-Path 'C:\\Program Files\\nodejs\\node.exe')) { $node = 'C:\\Program Files\\nodejs\\node.exe' }
-  if ($node) {
-    Start-Process -FilePath $node -ArgumentList "\`"$dir\\agent\\agent.js\`" --config \`"$dir\\config.json\`"" -WorkingDirectory $dir -WindowStyle Hidden
-    Log "已通过 Start-Process 拉起新采集端"
-  } else {
-    Log "错误：未找到 node.exe，无法拉起采集端"
-  }
-} else {
-  Log ("计划任务重启成功，新 PID=" + ($alive | Select-Object -First 1 -ExpandProperty ProcessId))
-}
-`;
-    fs.writeFileSync(script, ps, 'utf8');
-    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    child.unref();
-    setTimeout(() => process.exit(0), 500);
+    const nodeExePath = process.execPath;
+    // Pure ASCII + UTF-8 BOM: prevents Windows PowerShell 5.1 (GBK/CP936) parser errors on UTF-8 Chinese strings
+    const ps = [
+      'param()',
+      "$ErrorActionPreference = 'Continue'",
+      `$dir = '${dir.replace(/'/g, "''")}'`,
+      `$src = '${staged.src.replace(/'/g, "''")}'`,
+      `$staging = '${staged.staging.replace(/'/g, "''")}'`,
+      `$logFile = '${logOut.replace(/'/g, "''")}'`,
+      `$nodeExe = '${nodeExePath.replace(/'/g, "''")}'`,
+      `$cfgPath = '${configPath.replace(/'/g, "''")}'`,
+      `$oldPid = ${process.pid}`,
+      'function Log($m) {',
+      '  try { Add-Content -Path $logFile -Value ("$(Get-Date -Format o) " + $m) -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}',
+      '}',
+      'Log ("Start agent self-update oldPid=" + $oldPid)',
+      'for ($i = 0; $i -lt 30; $i++) {',
+      '  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }',
+      '  if ($i -eq 10) {',
+      '    Log ("Old process still alive after 5s, stopping PID=" + $oldPid)',
+      '    Stop-Process -Id $oldPid -Force -ErrorAction SilentlyContinue',
+      '  }',
+      '  Start-Sleep -Milliseconds 500',
+      '}',
+      'try {',
+      "  $task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '  if ($task) {',
+      "    Stop-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '    Start-Sleep -Milliseconds 800',
+      '  }',
+      '} catch {}',
+      '$copied = $false',
+      'for ($try = 1; $try -le 5; $try++) {',
+      '  try {',
+      "    New-Item -ItemType Directory -Force -Path (Join-Path $dir 'agent'), (Join-Path $dir 'shared') | Out-Null",
+      "    Copy-Item -Recurse -Force (Join-Path $src 'agent\\*') (Join-Path $dir 'agent')",
+      "    Copy-Item -Recurse -Force (Join-Path $src 'shared\\*') (Join-Path $dir 'shared')",
+      '    $copied = $true',
+      '    break',
+      '  } catch {',
+      '    Log ("Copy attempt " + $try + " failed: " + $_.Exception.Message)',
+      '    Start-Sleep -Seconds 1',
+      '  }',
+      '}',
+      'if ($copied) {',
+      '  Remove-Item -Recurse -Force $staging -ErrorAction SilentlyContinue',
+      '  Log "Files replaced successfully"',
+      '} else {',
+      '  Log "ERROR: failed to replace files after 5 attempts"',
+      '}',
+      "$task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      'if ($task) {',
+      '  Log "Starting scheduled task MinerMonitorAgent"',
+      "  Start-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '  Start-Sleep -Seconds 4',
+      '}',
+      '$alive = Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" -ErrorAction SilentlyContinue |',
+      "  Where-Object { $_.ProcessId -ne $oldPid -and $_.CommandLine -match 'agent\\.js' }",
+      'if (-not $alive) {',
+      '  Log "Scheduled task did not launch agent, falling back to Start-Process"',
+      '  if (-not (Test-Path $nodeExe)) {',
+      '    $cmdNode = (Get-Command node -ErrorAction SilentlyContinue).Source',
+      '    if ($cmdNode) { $nodeExe = $cmdNode }',
+      "    elseif (Test-Path 'C:\\Program Files\\nodejs\\node.exe') { $nodeExe = 'C:\\Program Files\\nodejs\\node.exe' }",
+      '  }',
+      '  if (Test-Path $nodeExe) {',
+      "    $agentEntry = Join-Path $dir 'agent\\agent.js'",
+      '    $argLine = \'"\' + $agentEntry + \'" --config "\' + $cfgPath + \'"\'',
+      '    $p = Start-Process -FilePath $nodeExe -ArgumentList $argLine -WorkingDirectory $dir -WindowStyle Hidden -PassThru',
+      '    Log ("Fallback Start-Process launched PID=" + $p.Id)',
+      '  } else {',
+      '    Log "ERROR: node.exe not found, cannot restart agent"',
+      '  }',
+      '} else {',
+      '  Log ("Agent restarted via scheduled task PID=" + ($alive | Select-Object -First 1 -ExpandProperty ProcessId))',
+      '}',
+    ].join('\r\n') + '\r\n';
+
+    fs.writeFileSync(script, '\uFEFF' + ps, 'utf8');
+
+    // Launch via WMI Win32_Process.Create so the updater runs under WmiPrvSE.exe,
+    // completely outside Task Scheduler's Job Object (cannot be killed when node.exe exits).
+    let launched = false;
+    try {
+      const { runCmd } = await import('./proc.js');
+      const cmdLine = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${script}"`;
+      const wmiPs = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}' }; exit $r.ReturnValue`;
+      const wr = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', wmiPs], { timeout: 10_000 });
+      if (wr.ok) {
+        launched = true;
+        logger.info('已通过 WMI 独立进程拉起 apply-update.ps1');
+      } else {
+        logger.warn(`WMI 拉起更新脚本失败，回退 detached spawn: ${wr.stderr || wr.error}`);
+      }
+    } catch (e) {
+      logger.warn(`WMI 拉起更新脚本异常，回退 detached spawn: ${e.message}`);
+    }
+    if (!launched) {
+      const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      child.unref();
+    }
+    setTimeout(() => process.exit(0), 1500);
     return '采集端已下载，正在替换并重启';
   }
 
