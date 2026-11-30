@@ -306,6 +306,43 @@ export class Updater {
     throw new Error(`未找到矿工 ${minerDef?.id || ''} 适用于 ${this.platform} 的 GitHub 下载包`);
   }
 
+  /** 优先通过服务器中转缓存拉取矿工，仅当旧版服务器无此接口(404)时回退直连 GitHub */
+  async ensureMiner(id, binName, { force = false, progress = () => {} } = {}) {
+    if (!force) {
+      const existing = this.resolveExe(id, binName);
+      if (existing) return { exe: existing, version: this.currentVersion(id), downloaded: false, source: 'local' };
+    }
+    if (this.serverUrl) {
+      const headers = { accept: 'application/json', 'user-agent': 'web-miner-monitor-agent' };
+      if (this.token) headers['x-rig-token'] = this.token;
+      const relayUrl = `${this.serverUrl}/api/miners/auto/${encodeURIComponent(id)}?platform=${encodeURIComponent(this.platform)}`;
+      const res = await fetch(relayUrl, { headers, signal: AbortSignal.timeout(120_000) });
+      if (res.ok) {
+        const pkg = await res.json();
+        this.log?.info?.(`正在从服务器中转下载 ${id} v${pkg.version}${pkg.cached ? '（命中缓存）' : '（服务端新缓存）'}`);
+        const installed = await this.installMiner({
+          id,
+          version: pkg.version,
+          url: pkg.url,
+          sha256: pkg.sha256,
+          entry: binName,
+          notes: pkg.cached ? 'server-cache' : 'server-relay',
+        }, progress);
+        const exe = path.join(installed.path, installed.entry);
+        return { exe, version: installed.version, downloaded: true, source: 'server-relay' };
+      }
+      if (res.status !== 404) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          if (j?.error) msg = j.error;
+        } catch { /* ignore */ }
+        throw new Error(`服务器中转拉取矿工失败: ${msg}`);
+      }
+    }
+    return this.ensureMinerFromGithub(id, binName, { force, progress });
+  }
+
   /** 确保指定矿工已安装：本地缺失时自动从 GitHub 拉取最新版本并落盘 */
   async ensureMinerFromGithub(id, binName, { force = false, progress = () => {} } = {}) {
     if (!force) {

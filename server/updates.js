@@ -10,9 +10,11 @@
 //   { "version": "1.0.0", "platform": "win32|linux|any", "notes": "...",
 //     "sha256": "...", "archive": "xxx.tar.gz", "minAgent": "1.1.0" }
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { now } from '../shared/util.js';
+import { MINERS } from '../shared/miners.js';
 
 const PLATFORMS = ['win32', 'linux', 'any'];
 const KINDS = ['agent', 'miner', 'system'];
@@ -44,6 +46,7 @@ export class UpdateCenter {
     this.log = log;
     this.cache = null;
     this.cacheAt = 0;
+    this.inflight = new Map();
     fs.mkdirSync(path.join(this.root, 'agent'), { recursive: true });
     fs.mkdirSync(path.join(this.root, 'miner'), { recursive: true });
     fs.mkdirSync(path.join(this.root, 'system'), { recursive: true });
@@ -184,6 +187,132 @@ export class UpdateCenter {
   streamArtifact(it) {
     const file = path.join(this.root, it.archive);
     return { file, size: fs.statSync(file).size };
+  }
+
+  /** 服务端中转缓存：优先命中 updates/miner/<id>/ 本地缓存，未命中则从 GitHub（含国内加速镜像回退）拉取并缓存 */
+  async ensureMinerPackage(minerId, platform = 'win32') {
+    const id = String(minerId || '');
+    const plat = PLATFORMS.includes(platform) ? platform : 'win32';
+    const def = MINERS[id];
+    if (!def || id === 'custom') throw new Error(`不支持自动缓存矿工: ${id}`);
+
+    // 1) 优先命中服务器本地缓存（含人工上传的包）
+    const hit = this.latest({ platform: plat }).find((it) => it.kind === 'miner' && it.id === id);
+    if (hit) {
+      await this.ensureSha(hit);
+      return { cached: true, item: hit };
+    }
+
+    // 2) 并发去重
+    const key = `${id}|${plat}`;
+    if (this.inflight.has(key)) return this.inflight.get(key);
+    const task = (async () => {
+      const rel = await this._resolveGithubRelease(def, plat);
+      const tmpFile = path.join(os.tmpdir(), `mm-miner-${id}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+      try {
+        const { usedMirror } = await this._downloadViaMirrors(rel.url, tmpFile);
+        const originalName = path.basename(new URL(rel.url).pathname) || `${id}-${rel.version}.zip`;
+        await this.saveUpload({
+          kind: 'miner',
+          id,
+          version: rel.version,
+          platform: plat,
+          notes: `server-cached (${rel.source}${usedMirror ? ', mirror' : ''})`,
+          file: tmpFile,
+          originalName,
+        });
+        const saved = this.find('miner', id, rel.version, plat);
+        if (!saved) throw new Error('缓存入库后未找到包记录');
+        await this.ensureSha(saved);
+        this.log?.info?.(`服务端已缓存矿工 ${id} v${rel.version} (${plat})`);
+        return { cached: false, item: saved };
+      } finally {
+        try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+      }
+    })();
+    this.inflight.set(key, task);
+    try { return await task; } finally { this.inflight.delete(key); }
+  }
+
+  async _resolveGithubRelease(def, platform) {
+    const gh = def.github;
+    const isWin = platform === 'win32';
+    const pattern = isWin ? gh?.winAsset : gh?.linuxAsset;
+    if (gh?.repo && pattern) {
+      try {
+        const res = await fetch(`https://api.github.com/repos/${gh.repo}/releases/latest`, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'web-miner-monitor-server' },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (res.ok) {
+          const j = await res.json();
+          const version = String(j.tag_name || '').replace(/^v/i, '').trim() || def.version || '1.0.0';
+          const assets = Array.isArray(j.assets) ? j.assets : [];
+          const asset = assets.find((a) =>
+            a?.browser_download_url &&
+            pattern.test(String(a.name || '')) &&
+            !/\.(sha256|sha512|sig|asc|txt)$/i.test(String(a.name || ''))
+          );
+          if (asset) return { version, url: asset.browser_download_url, source: 'github-latest' };
+        }
+      } catch (e) {
+        this.log?.warn?.(`查询 GitHub Releases ${gh.repo} 失败: ${e.message}`);
+      }
+    }
+    if (isWin && def.download) {
+      return { version: def.version || '1.0.0', url: def.download, source: 'fallback' };
+    }
+    throw new Error(`未找到矿工 ${def.id} 适用于 ${platform} 的发布包`);
+  }
+
+  async _downloadViaMirrors(rawUrl, dest) {
+    const custom = String(process.env.MM_GITHUB_PROXY || '').replace(/\/+$/, '');
+    const prefixes = [
+      ...(custom ? [custom] : []),
+      'https://ghfast.top',
+      'https://gh-proxy.com',
+      'https://mirror.ghproxy.com',
+      '',
+    ];
+    const errors = [];
+    for (const prefix of prefixes) {
+      const url = prefix ? `${prefix}/${rawUrl}` : rawUrl;
+      try {
+        const res = await fetch(url, {
+          headers: { 'user-agent': 'web-miner-monitor-server' },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(90_000),
+        });
+        if (!res.ok) { errors.push(`${prefix || 'direct'}: HTTP ${res.status}`); continue; }
+        const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+        if (ctype.includes('text/html')) { errors.push(`${prefix || 'direct'}: HTML 响应`); continue; }
+        const out = fs.createWriteStream(dest);
+        const reader = res.body.getReader();
+        let total = 0;
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            out.write(Buffer.from(value));
+            total += value.length;
+          }
+        } finally {
+          await new Promise((r) => out.end(r));
+        }
+        // 校验文件体积与压缩包魔数（ZIP=PK / GZIP=1f 8b / XZ=fd 37）
+        if (total < 32 * 1024) { errors.push(`${prefix || 'direct'}: 文件过小(${total}B)`); continue; }
+        const fd = fs.openSync(dest, 'r');
+        const head = Buffer.alloc(4);
+        fs.readSync(fd, head, 0, 4, 0);
+        fs.closeSync(fd);
+        const okMagic = (head[0] === 0x50 && head[1] === 0x4b) || (head[0] === 0x1f && head[1] === 0x8b) || (head[0] === 0xfd && head[1] === 0x37);
+        if (!okMagic) { errors.push(`${prefix || 'direct'}: 非有效压缩包`); continue; }
+        return { usedMirror: !!prefix, size: total };
+      } catch (e) {
+        errors.push(`${prefix || 'direct'}: ${e.cause?.code || e.message}`);
+      }
+    }
+    throw new Error(`服务端拉取矿工失败（${errors.slice(0, 4).join('; ')}）`);
   }
 
   /** 概览：各类升级包与已安装版本矩阵 */

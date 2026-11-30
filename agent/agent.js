@@ -245,24 +245,25 @@ function resolveProfile(serverCfg) {
 const autoDownloadCooldown = new Map(); // minerId -> lastFailedAt
 const autoDownloading = new Set();
 
-/** 若矿工二进制不存在且未手动指定 binPath，自动从 GitHub 拉取最新版 */
-async function ensureMinerBinary(profile) {
+/** 若矿工二进制不存在且未手动指定 binPath，优先通过服务器中转自动下载最新版 */
+async function ensureMinerBinary(profile, { bypassCooldown = false } = {}) {
   if (!profile || !profile.exe || fs.existsSync(profile.exe)) return profile;
   if (profile.hasCustomBinPath || profile.miner === 'custom' || !config.autoDownloadMiner) return profile;
   if (autoDownloading.has(profile.miner)) return profile;
   const lastFail = autoDownloadCooldown.get(profile.miner) || 0;
-  if (now() - lastFail < 5 * 60_000) return profile;
+  if (!bypassCooldown && now() - lastFail < 5 * 60_000) return profile;
 
   autoDownloading.add(profile.miner);
   try {
-    logger.info(`未找到矿工 ${profile.miner}，正在从 GitHub 自动下载最新版本...`);
-    api('POST', '/api/agent/event', { level: 'info', message: `本地缺少矿工 ${profile.miner}，正在从 GitHub 自动下载最新版本...` }).catch(() => {});
-    const r = await updater.ensureMinerFromGithub(profile.miner, path.basename(profile.exe));
+    logger.info(`未找到矿工 ${profile.miner}，正在从服务器中转自动下载最新版本...`);
+    api('POST', '/api/agent/event', { level: 'info', message: `本地缺少矿工 ${profile.miner}，正在通过服务器中转自动下载...` }).catch(() => {});
+    const r = await updater.ensureMiner(profile.miner, path.basename(profile.exe));
     if (r?.exe && fs.existsSync(r.exe)) {
       profile.exe = r.exe;
       profile.version = r.version;
-      logger.info(`矿工 ${profile.miner} v${r.version} 自动下载完成：${r.exe}`);
-      api('POST', '/api/agent/event', { level: 'info', message: `已从 GitHub 自动下载并安装 ${profile.miner} v${r.version}` }).catch(() => {});
+      const via = r.source === 'server-relay' ? '服务器中转' : 'GitHub';
+      logger.info(`矿工 ${profile.miner} v${r.version} 自动下载完成（${via}）：${r.exe}`);
+      api('POST', '/api/agent/event', { level: 'info', message: `已通过${via}自动下载并安装 ${profile.miner} v${r.version}` }).catch(() => {});
     }
   } catch (e) {
     autoDownloadCooldown.set(profile.miner, now());
@@ -356,7 +357,7 @@ async function execCommand(cmd) {
     switch (cmd.type) {
       case 'start': {
         if (!ctx.profile) throw new Error('尚未分配飞行表');
-        await ensureMinerBinary(ctx.profile);
+        await ensureMinerBinary(ctx.profile, { bypassCooldown: true });
         const r = await runner.start(ctx.profile);
         out.output = r.already ? '矿工已在运行' : `已启动 PID ${r.pid}`;
         await applyOverclock(ctx.profile);
@@ -369,7 +370,7 @@ async function execCommand(cmd) {
       }
       case 'restart': {
         if (!ctx.profile) throw new Error('尚未分配飞行表');
-        await ensureMinerBinary(ctx.profile);
+        await ensureMinerBinary(ctx.profile, { bypassCooldown: true });
         const r = await runner.restart(ctx.profile);
         out.output = `已重启 PID ${r.pid}`;
         await applyOverclock(ctx.profile);

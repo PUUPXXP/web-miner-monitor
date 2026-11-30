@@ -864,6 +864,28 @@ export function createApi(ctx) {
     fs.createReadStream(file).pipe(res);
   });
 
+  /** 矿工中转缓存：若服务端尚未缓存该矿工，则自动通过 GitHub/国内镜像拉取并缓存后返回下载地址 */
+  router.get('/api/miners/auto/:id', async (req, res) => {
+    const rig = req.rig || auth.rigFor(req, new URL(req.url, 'http://x'));
+    if (!rig && !req.user) return sendError(res, 401, '需要矿机密钥或管理员登录');
+    const id = String(req.params.id || '');
+    const platform = req.query.platform === 'linux' ? 'linux' : 'win32';
+    try {
+      const { cached, item } = await updates.ensureMinerPackage(id, platform);
+      sendJson(res, 200, {
+        id: item.id,
+        version: item.version,
+        platform: item.platform,
+        size: item.size,
+        sha256: item.sha256,
+        cached,
+        url: `/api/updates/download/miner/${encodeURIComponent(item.id)}/${encodeURIComponent(item.version)}`,
+      });
+    } catch (e) {
+      sendError(res, 502, e.message);
+    }
+  });
+
   // 控制台上传升级包（multipart 手工解析，零依赖）
   router.post('/api/updates/upload', async (req, res) => {
     const ctype = String(req.headers['content-type'] || '');
@@ -1024,8 +1046,8 @@ export function createApi(ctx) {
 
   // ───────── 分发 ─────────
   const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/agent/register', '/api/agent/bundle', '/api/health', '/api/os/manifest']);
-  // 允许用矿机密钥访问（采集端拉升级清单/回传进度）
-  const RIG_TOKEN_PATHS = new Set(['/api/updates/feed', '/api/updates/progress', '/api/updates/download', '/api/agent/bundle', '/api/agent/bundle.tar.gz']);
+  // 允许用矿机密钥访问（采集端拉升级清单/回传进度/中转拉取矿工）
+  const RIG_TOKEN_PATHS = new Set(['/api/updates/feed', '/api/updates/progress', '/api/updates/download', '/api/miners/auto', '/api/agent/bundle', '/api/agent/bundle.tar.gz']);
 
   async function dispatch(req, res, url) {
     if (url.pathname.startsWith('/api/agent/') && !PUBLIC_PATHS.has(url.pathname)) {
