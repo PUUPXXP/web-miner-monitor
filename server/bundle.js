@@ -133,6 +133,7 @@ Write-Host "    已注册：$RigName ($RigId)" -ForegroundColor Green
 #  矿机: ${displayName}
 # ============================================================
 $ErrorActionPreference = 'Stop'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $Server  = '${safeBase}'
 $RigId   = '${rigId}'
 $Token   = '${token}'
@@ -178,7 +179,7 @@ $cfgJson = $cfg | ConvertTo-Json -Depth 5
 
 Write-Host "[4/4] 注册开机自启计划任务 ..." -ForegroundColor Cyan
 $taskName = 'MinerMonitorAgent'
-$action = New-ScheduledTaskAction -Execute $NodeExe -Argument "\\"$Install\\agent\\agent.js\\" --config \\"$Install\\config.json\\"" -WorkingDirectory $Install
+$action = New-ScheduledTaskAction -Execute $NodeExe -Argument "\`"$Install\\agent\\agent.js\`" --config \`"$Install\\config.json\`"" -WorkingDirectory $Install
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest

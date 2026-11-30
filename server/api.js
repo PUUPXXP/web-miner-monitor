@@ -220,6 +220,7 @@ export function createApi(ctx) {
   const publicBase = (req) => {
     if (req.query?.base) return String(req.query.base).replace(/\/+$/, '');
     if (S().publicUrl) return String(S().publicUrl).replace(/\/+$/, '');
+    if (process.env.MM_PUBLIC_URL) return String(process.env.MM_PUBLIC_URL).replace(/\/+$/, '');
     const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (process.env.MM_HTTPS === 'true' ? 'https' : 'http');
     return `${proto}://${req.headers.host}`;
   };

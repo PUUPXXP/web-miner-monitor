@@ -487,7 +487,7 @@ if ($task) {
 } else {
   $node = (Get-Command node -ErrorAction SilentlyContinue).Source
   if (-not $node -and (Test-Path 'C:\\Program Files\\nodejs\\node.exe')) { $node = 'C:\\Program Files\\nodejs\\node.exe' }
-  Start-Process -FilePath $node -ArgumentList "\\"$dir\\agent\\agent.js\\" --config \\"$dir\\config.json\\"" -WorkingDirectory $dir -WindowStyle Hidden
+  Start-Process -FilePath $node -ArgumentList "\`"$dir\\agent\\agent.js\`" --config \`"$dir\\config.json\`"" -WorkingDirectory $dir -WindowStyle Hidden
 }
 `;
     fs.writeFileSync(script, ps, 'utf8');
