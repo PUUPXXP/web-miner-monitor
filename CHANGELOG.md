@@ -2,6 +2,15 @@
 
 本文件记录 `web-miner-monitor`（矿机监控中心与采集端）的所有版本变更。
 
+## v1.3.4 (2026-12-01)
+
+### 修复
+- **PRL 行情/全网算力双源修复**（`server/network.js`）：移除失效的 `gateTicker('PRL_USDT')` 与返回 403 的 `miningpoolstats.stream/data/pearl.js`，改为并行请求 WhatToMine（`coins/469.json`）与 Kryptex（`prl/api/v1/pool/stats`、`api/v1/rates`）。全网算力优先取 WhatToMine `nethash`、Kryptex `net_hashrate` 互备；价格优先取 Kryptex rates 中的真实 PRL USD 价格，否则回退 WhatToMine `exchange_rate`（BTC 计价时按 Kryptex 或 CoinLore `id=90` 的 BTC USD 价格换算）。
+- **PRL 收益计算与实时出块数据对齐**（`server/api.js`）：`estimateEarnings()` 的 PRL 分支优先使用实时 `net.PRL.blockTime` 与 `net.PRL.blockReward` 计算 `coinPerDay`，缺失时回退配置 `blockTimeSec` 与 `pearlSubsidy(height)`。
+- **消除 XMR 告警刷屏**（`server/network.js`）：XMR 价格改为 CoinLore 优先、CoinGecko 兜底，仅在两者均失败时才记录告警，避免 CoinGecko 超时导致每 5 分钟重复刷屏。
+
+---
+
 ## v1.3.3 (2026-12-01)
 
 ### 修复

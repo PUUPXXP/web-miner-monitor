@@ -1152,8 +1152,10 @@ function estimateEarnings(c, net, registry = COINS, settings = {}) {
   if (c.coin === 'PRL') {
     const height = num(net.net?.PRL?.height) || 0;
     const { blockTimeSec } = registry?.PRL?.emission || COINS.PRL?.emission || { blockTimeSec: 194 };
-    const blocksPerDay = 86400 / blockTimeSec;
-    coinPerDay = share * blocksPerDay * pearlSubsidy(height);
+    const effectiveBlockTime = num(net.net?.PRL?.blockTime) || blockTimeSec;
+    const subsidy = num(net.net?.PRL?.blockReward) ?? pearlSubsidy(height);
+    const blocksPerDay = 86400 / effectiveBlockTime;
+    coinPerDay = share * blocksPerDay * subsidy;
   } else if (c.coin === 'XMR') {
     const reward = num(net.net?.XMR?.lastReward) ?? 0.6;
     const blocksPerDay = 86400 / 120;
