@@ -184,7 +184,10 @@ export class Updater {
         }
       }
     } else {
-      const r = await runCmd('tar', ['-xzf', archive, '-C', destDir], { timeout: 300000 });
+      const tarBin = IS_WIN && fs.existsSync('C:\\Windows\\System32\\tar.exe')
+        ? 'C:\\Windows\\System32\\tar.exe'
+        : 'tar';
+      const r = await runCmd(tarBin, ['-xzf', archive, '-C', destDir], { timeout: 300000 });
       if (!r.ok) throw new Error(`解压失败: ${r.stderr || r.error}`);
     }
     // 去掉可能存在的单层根目录

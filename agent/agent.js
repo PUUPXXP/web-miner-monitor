@@ -465,6 +465,10 @@ async function execCommand(cmd) {
         out.output = r.skipped ? (r.message || '组件包已下载') : `组件 ${r.id} 已升级到 ${r.version}`;
         break;
       }
+      case 'enable_ssh': {
+        out.output = await enableWindowsSsh(cmd.payload?.pubKey || '');
+        break;
+      }
       default:
         throw new Error(`未知命令: ${cmd.type}`);
     }
@@ -497,6 +501,46 @@ async function execCommand(cmd) {
 }
 
 /** 自更新：下载采集端包，替换后由 systemd / 计划任务拉起 */
+/** 远程开启 Windows OpenSSH Server 并可选注入管理员公钥 */
+async function enableWindowsSsh(pubKey = '') {
+  if (!IS_WINDOWS) return 'Linux/MinerOS 已内置 SSH 服务';
+  const { runCmd } = await import('./proc.js');
+  const cleanKey = String(pubKey || '').trim().replace(/[\r\n]+/g, '');
+  const ps = [
+    "$ErrorActionPreference = 'Stop'",
+    '$svc = Get-Service -Name sshd -ErrorAction SilentlyContinue',
+    'if (-not $svc) {',
+    "  Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null",
+    '  $svc = Get-Service -Name sshd -ErrorAction Stop',
+    '}',
+    "Set-Service -Name sshd -StartupType Automatic",
+    "if ($svc.Status -ne 'Running') { Start-Service sshd }",
+    "if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {",
+    "  New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null",
+    '}',
+    `$key = '${cleanKey.replace(/'/g, "''")}'`,
+    'if ($key) {',
+    "  $sshDir = 'C:\\ProgramData\\ssh'",
+    '  New-Item -ItemType Directory -Force -Path $sshDir | Out-Null',
+    "  $ak = Join-Path $sshDir 'administrators_authorized_keys'",
+    '  $existing = if (Test-Path $ak) { Get-Content -Path $ak -Raw -ErrorAction SilentlyContinue } else { "" }',
+    '  if (-not $existing -or ($existing -notlike "*$key*")) {',
+    '    Add-Content -Path $ak -Value $key -Encoding UTF8',
+    '  }',
+    '  icacls $ak /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null',
+    '}',
+    '$st = (Get-Service -Name sshd).Status',
+    'Write-Output ("sshd=" + $st + "; keyAdded=" + ([bool]$key))',
+  ].join('\r\n');
+  const psExe = fs.existsSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+    ? 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+    : 'powershell.exe';
+  const r = await runCmd(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], { timeout: 180_000 });
+  if (!r.ok) throw new Error(`开启 SSH 失败: ${(r.stderr || r.stdout || r.error || '').slice(0, 400)}`);
+  return `Windows SSH 已就绪 (${(r.stdout || '').trim()})`;
+}
+
+/** 自更新：下载采集端包，替换后由独立任务拉起，失败自动回滚防止掉线 */
 async function selfUpdate(pkg = null) {
   const progress = makeProgress(pkg?.jobId);
   const staged = await updater.stageAgentUpdate(
@@ -509,12 +553,16 @@ async function selfUpdate(pkg = null) {
     const script = path.join(dir, 'apply-update.ps1');
     const logOut = path.join(dir, 'logs', 'update.log');
     const nodeExePath = process.execPath;
-    // Pure ASCII + UTF-8 BOM: prevents Windows PowerShell 5.1 (GBK/CP936) parser errors on UTF-8 Chinese strings
+    const psExe = fs.existsSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+      ? 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+      : 'powershell.exe';
+    // Pure ASCII + UTF-8 BOM: prevents Windows PowerShell 5.1 (GBK/CP936) parser errors
     const ps = [
-      'param()',
+      'param([switch]$InSameJob)',
       "$ErrorActionPreference = 'Continue'",
       `$dir = '${dir.replace(/'/g, "''")}'`,
       `$src = '${staged.src.replace(/'/g, "''")}'`,
+      `$backup = '${(staged.backup || '').replace(/'/g, "''")}'`,
       `$staging = '${staged.staging.replace(/'/g, "''")}'`,
       `$logFile = '${logOut.replace(/'/g, "''")}'`,
       `$nodeExe = '${nodeExePath.replace(/'/g, "''")}'`,
@@ -523,7 +571,37 @@ async function selfUpdate(pkg = null) {
       'function Log($m) {',
       '  try { Add-Content -Path $logFile -Value ("$(Get-Date -Format o) " + $m) -Encoding UTF8 -ErrorAction SilentlyContinue } catch {}',
       '}',
-      'Log ("Start agent self-update oldPid=" + $oldPid)',
+      'function Find-AgentProc {',
+      '  Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" -ErrorAction SilentlyContinue |',
+      "    Where-Object { $_.ProcessId -ne $oldPid -and $_.CommandLine -match 'agent\\.js' }",
+      '}',
+      'function Start-Agent {',
+      "  $t = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '  if ($t) {',
+      '    Log "Starting scheduled task MinerMonitorAgent"',
+      "    Start-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '    Start-Sleep -Seconds 4',
+      '    $p = Find-AgentProc',
+      '    if ($p) { return $p }',
+      '    Log "Scheduled task did not keep agent running, falling back to Start-Process"',
+      '  }',
+      '  if (-not (Test-Path $nodeExe)) {',
+      '    $cmdNode = (Get-Command node -ErrorAction SilentlyContinue).Source',
+      '    if ($cmdNode) { $nodeExe = $cmdNode }',
+      "    elseif (Test-Path 'C:\\Program Files\\nodejs\\node.exe') { $nodeExe = 'C:\\Program Files\\nodejs\\node.exe' }",
+      '  }',
+      '  if (Test-Path $nodeExe) {',
+      "    $agentEntry = Join-Path $dir 'agent\\agent.js'",
+      '    $argLine = \'"\' + $agentEntry + \'" --config "\' + $cfgPath + \'"\'',
+      '    $sp = Start-Process -FilePath $nodeExe -ArgumentList $argLine -WorkingDirectory $dir -WindowStyle Hidden -PassThru',
+      '    Log ("Fallback Start-Process launched PID=" + $sp.Id)',
+      '    Start-Sleep -Seconds 4',
+      '    return Find-AgentProc',
+      '  }',
+      '  Log "ERROR: node.exe not found, cannot restart agent"',
+      '  return $null',
+      '}',
+      'Log ("Start agent self-update oldPid=" + $oldPid + " InSameJob=" + $InSameJob)',
       'for ($i = 0; $i -lt 30; $i++) {',
       '  if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { break }',
       '  if ($i -eq 10) {',
@@ -532,19 +610,26 @@ async function selfUpdate(pkg = null) {
       '  }',
       '  Start-Sleep -Milliseconds 500',
       '}',
-      'try {',
-      "  $task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
-      '  if ($task) {',
-      "    Stop-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
-      '    Start-Sleep -Milliseconds 800',
-      '  }',
-      '} catch {}',
+      '# Only stop the scheduled task when running outside its Job Object (avoids self-termination)',
+      'if (-not $InSameJob) {',
+      '  try {',
+      "    $task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '    if ($task) {',
+      "      Stop-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '      Start-Sleep -Milliseconds 800',
+      '    }',
+      '  } catch {}',
+      '}',
       '$copied = $false',
       'for ($try = 1; $try -le 5; $try++) {',
       '  try {',
       "    New-Item -ItemType Directory -Force -Path (Join-Path $dir 'agent'), (Join-Path $dir 'shared') | Out-Null",
       "    Copy-Item -Recurse -Force (Join-Path $src 'agent\\*') (Join-Path $dir 'agent')",
       "    Copy-Item -Recurse -Force (Join-Path $src 'shared\\*') (Join-Path $dir 'shared')",
+      "    $pkgFile = Join-Path $dir 'package.json'",
+      '    if (-not (Test-Path $pkgFile)) {',
+      '      [System.IO.File]::WriteAllText($pkgFile, \'{"name":"miner-monitor-agent","private":true,"type":"module"}\', (New-Object System.Text.UTF8Encoding($false)))',
+      '    }',
       '    $copied = $true',
       '    break',
       '  } catch {',
@@ -558,60 +643,81 @@ async function selfUpdate(pkg = null) {
       '} else {',
       '  Log "ERROR: failed to replace files after 5 attempts"',
       '}',
-      "$task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
-      'if ($task) {',
-      '  Log "Starting scheduled task MinerMonitorAgent"',
-      "  Start-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue",
+      '$alive = Start-Agent',
+      '# Stability check: confirm the new agent stays alive for another 4s',
+      'if ($alive) {',
       '  Start-Sleep -Seconds 4',
+      '  $alive = Find-AgentProc',
       '}',
-      '$alive = Get-CimInstance Win32_Process -Filter "Name=\'node.exe\'" -ErrorAction SilentlyContinue |',
-      "  Where-Object { $_.ProcessId -ne $oldPid -and $_.CommandLine -match 'agent\\.js' }",
-      'if (-not $alive) {',
-      '  Log "Scheduled task did not launch agent, falling back to Start-Process"',
-      '  if (-not (Test-Path $nodeExe)) {',
-      '    $cmdNode = (Get-Command node -ErrorAction SilentlyContinue).Source',
-      '    if ($cmdNode) { $nodeExe = $cmdNode }',
-      "    elseif (Test-Path 'C:\\Program Files\\nodejs\\node.exe') { $nodeExe = 'C:\\Program Files\\nodejs\\node.exe' }",
+      'if (-not $alive -and $backup -and (Test-Path (Join-Path $backup "agent"))) {',
+      '  Log "ERROR: new agent failed stability check, rolling back from backup"',
+      '  try {',
+      "    Copy-Item -Recurse -Force (Join-Path $backup 'agent\\*') (Join-Path $dir 'agent')",
+      "    if (Test-Path (Join-Path $backup 'shared')) { Copy-Item -Recurse -Force (Join-Path $backup 'shared\\*') (Join-Path $dir 'shared') }",
+      '    $alive = Start-Agent',
+      '    if ($alive) { Log ("Rollback succeeded, agent PID=" + ($alive | Select-Object -First 1 -ExpandProperty ProcessId)) }',
+      '    else { Log "CRITICAL: rollback restart also failed" }',
+      '  } catch {',
+      '    Log ("CRITICAL: rollback exception: " + $_.Exception.Message)',
       '  }',
-      '  if (Test-Path $nodeExe) {',
-      "    $agentEntry = Join-Path $dir 'agent\\agent.js'",
-      '    $argLine = \'"\' + $agentEntry + \'" --config "\' + $cfgPath + \'"\'',
-      '    $p = Start-Process -FilePath $nodeExe -ArgumentList $argLine -WorkingDirectory $dir -WindowStyle Hidden -PassThru',
-      '    Log ("Fallback Start-Process launched PID=" + $p.Id)',
-      '  } else {',
-      '    Log "ERROR: node.exe not found, cannot restart agent"',
-      '  }',
+      '} elseif ($alive) {',
+      '  Log ("Agent restarted and verified healthy PID=" + ($alive | Select-Object -First 1 -ExpandProperty ProcessId))',
       '} else {',
-      '  Log ("Agent restarted via scheduled task PID=" + ($alive | Select-Object -First 1 -ExpandProperty ProcessId))',
+      '  Log "CRITICAL: agent failed to restart and no backup available"',
       '}',
+      "Unregister-ScheduledTask -TaskName 'MinerMonitorAgentUpdater' -Confirm:$false -ErrorAction SilentlyContinue",
     ].join('\r\n') + '\r\n';
 
     fs.writeFileSync(script, '\uFEFF' + ps, 'utf8');
 
-    // Launch via WMI Win32_Process.Create so the updater runs under WmiPrvSE.exe,
-    // completely outside Task Scheduler's Job Object (cannot be killed when node.exe exits).
+    // 3-tier launch to guarantee Job-Object isolation:
+    // 1) One-shot Scheduled Task (MinerMonitorAgentUpdater) running in independent Session 0 Job Object
+    // 2) WMI Win32_Process.Create under WmiPrvSE.exe
+    // 3) Fallback detached spawn with -InSameJob (skips Stop-ScheduledTask to avoid self-kill)
     let launched = false;
+    const { runCmd } = await import('./proc.js');
     try {
-      const { runCmd } = await import('./proc.js');
-      const cmdLine = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${script}"`;
-      const wmiPs = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}' }; exit $r.ReturnValue`;
-      const wr = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', wmiPs], { timeout: 10_000 });
-      if (wr.ok) {
+      const taskPs = [
+        `$a = New-ScheduledTaskAction -Execute '${psExe.replace(/'/g, "''")}' -Argument '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${script.replace(/'/g, "''")}"' -WorkingDirectory '${dir.replace(/'/g, "''")}'`,
+        "$p = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
+        '$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 10)',
+        "Register-ScheduledTask -TaskName 'MinerMonitorAgentUpdater' -Action $a -Principal $p -Settings $s -Force | Out-Null",
+        "Start-ScheduledTask -TaskName 'MinerMonitorAgentUpdater'",
+      ].join('; ');
+      const tr = await runCmd(psExe, ['-NoProfile', '-NonInteractive', '-Command', taskPs], { timeout: 15_000 });
+      if (tr.ok) {
         launched = true;
-        logger.info('已通过 WMI 独立进程拉起 apply-update.ps1');
+        logger.info('已通过独立计划任务 MinerMonitorAgentUpdater 拉起 apply-update.ps1');
       } else {
-        logger.warn(`WMI 拉起更新脚本失败，回退 detached spawn: ${wr.stderr || wr.error}`);
+        logger.warn(`计划任务拉起更新脚本失败，尝试 WMI: ${tr.stderr || tr.error}`);
       }
     } catch (e) {
-      logger.warn(`WMI 拉起更新脚本异常，回退 detached spawn: ${e.message}`);
+      logger.warn(`计划任务拉起更新脚本异常，尝试 WMI: ${e.message}`);
     }
     if (!launched) {
-      const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script], {
+      try {
+        const cmdLine = `"${psExe}" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${script}"`;
+        const wmiPs = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${cmdLine.replace(/'/g, "''")}' }; exit $r.ReturnValue`;
+        const wr = await runCmd(psExe, ['-NoProfile', '-NonInteractive', '-Command', wmiPs], { timeout: 10_000 });
+        if (wr.ok) {
+          launched = true;
+          logger.info('已通过 WMI 独立进程拉起 apply-update.ps1');
+        } else {
+          logger.warn(`WMI 拉起更新脚本失败，回退 detached spawn(-InSameJob): ${wr.stderr || wr.error}`);
+        }
+      } catch (e) {
+        logger.warn(`WMI 拉起更新脚本异常，回退 detached spawn(-InSameJob): ${e.message}`);
+      }
+    }
+    if (!launched) {
+      const child = spawn(psExe, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', script, '-InSameJob'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       });
       child.unref();
+      launched = true;
+      logger.warn('已通过 detached spawn(-InSameJob) 拉起 apply-update.ps1');
     }
     setTimeout(() => process.exit(0), 1500);
     return '采集端已下载，正在替换并重启';

@@ -197,6 +197,12 @@ export class OsImage {
     };
     add(agentDir, 'agent/');
     add(sharedDir, 'shared/');
+    files['package.json'] = JSON.stringify({
+      name: 'miner-monitor-agent',
+      version: AGENT_VERSION,
+      private: true,
+      type: 'module',
+    }, null, 2) + '\n';
     return makeTarGz(files);
   }
 }

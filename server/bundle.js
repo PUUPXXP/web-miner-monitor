@@ -109,8 +109,9 @@ export function buildAgentZip(projectRoot) {
 }
 
 /** 生成 Windows 一键安装脚本（PowerShell）；token 为空时走自动注册模式 */
-export function installScript({ baseUrl, token = '', rigId = '', name = '' }) {
+export function installScript({ baseUrl, token = '', rigId = '', name = '', sshPubKey = '' }) {
   const safeBase = String(baseUrl || '').replace(/\/+$/, '');
+  const safeSshKey = String(sshPubKey || '').trim().replace(/[\r\n]+/g, '').replace(/'/g, "''");
   const autoReg = !token;
   const displayName = name || (autoReg ? '自动注册（按本机主机名）' : rigId);
   const regBlock = autoReg ? `
@@ -176,6 +177,36 @@ $cfg = [ordered]@{
 $cfgJson = $cfg | ConvertTo-Json -Depth 5
 # 显式使用无 BOM UTF-8，避免 PowerShell 5.1 写入 BOM 导致 JSON.parse 失败
 [System.IO.File]::WriteAllText((Join-Path $Install 'config.json'), $cfgJson, (New-Object System.Text.UTF8Encoding($false)))
+
+Write-Host "[3.5/4] 配置 Windows OpenSSH 调试连接 ..." -ForegroundColor Cyan
+try {
+  $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+  if (-not $sshd) {
+    Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null
+    $sshd = Get-Service -Name sshd -ErrorAction SilentlyContinue
+  }
+  if ($sshd) {
+    Set-Service -Name sshd -StartupType Automatic
+    if ($sshd.Status -ne 'Running') { Start-Service sshd }
+    if (-not (Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue)) {
+      New-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -DisplayName 'OpenSSH Server (sshd)' -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
+    }
+    $SshPubKey = '${safeSshKey}'
+    if ($SshPubKey) {
+      $sshDir = 'C:\\ProgramData\\ssh'
+      New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
+      $ak = Join-Path $sshDir 'administrators_authorized_keys'
+      $existing = if (Test-Path $ak) { Get-Content -Path $ak -Raw -ErrorAction SilentlyContinue } else { '' }
+      if (-not $existing -or ($existing -notlike "*$SshPubKey*")) {
+        Add-Content -Path $ak -Value $SshPubKey -Encoding UTF8
+      }
+      icacls $ak /inheritance:r /grant 'Administrators:F' /grant 'SYSTEM:F' | Out-Null
+    }
+    Write-Host '    OpenSSH Server (TCP 22) 已启用' -ForegroundColor Green
+  }
+} catch {
+  Write-Host "    OpenSSH 配置跳过（不影响采集端）: $($_.Exception.Message)" -ForegroundColor Yellow
+}
 
 Write-Host "[4/4] 注册开机自启计划任务 ..." -ForegroundColor Cyan
 $taskName = 'MinerMonitorAgent'

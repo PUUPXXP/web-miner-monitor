@@ -225,19 +225,21 @@ export function createApi(ctx) {
     return `${proto}://${req.headers.host}`;
   };
 
+  const defaultSshPubKey = (req) => String(req.query?.sshPubKey || S().sshPubKey || process.env.MM_SSH_PUBKEY || '').trim();
+
   router.get('/api/rigs/:id/install', async (req, res) => {
     const rig = db.rigById(req.params.id);
     if (!rig) return sendError(res, 404, '矿机不存在');
     const base = publicBase(req);
     const fname = `install-${safeFilename(rig.name)}.ps1`;
-    sendText(res, 200, installScript({ baseUrl: base, token: rig.token, rigId: rig.id, name: rig.name }),
+    sendText(res, 200, installScript({ baseUrl: base, token: rig.token, rigId: rig.id, name: rig.name, sshPubKey: defaultSshPubKey(req) }),
       'text/plain; charset=utf-8', { 'content-disposition': contentDisposition(fname) });
   });
 
   /** 通用 Windows 安装脚本（无需先建矿机，首次运行自动注册） */
   router.get('/api/agent/install.ps1', async (req, res) => {
     const base = publicBase(req);
-    sendText(res, 200, installScript({ baseUrl: base }),
+    sendText(res, 200, installScript({ baseUrl: base, sshPubKey: defaultSshPubKey(req) }),
       'text/plain; charset=utf-8', { 'content-disposition': contentDisposition('install-windows-agent.ps1') });
   });
 
@@ -284,7 +286,7 @@ export function createApi(ctx) {
     if (!rig) return sendError(res, 404, '矿机不存在');
     const body = await readBody(req);
     const type = String(body?.type || '');
-    const allowed = ['start', 'stop', 'restart', 'reboot', 'shutdown', 'apply_oc', 'reset_oc', 'update_agent', 'update_miner', 'update_system', 'rollback_miner', 'sync_config', 'run'];
+    const allowed = ['start', 'stop', 'restart', 'reboot', 'shutdown', 'apply_oc', 'reset_oc', 'update_agent', 'update_miner', 'update_system', 'rollback_miner', 'sync_config', 'enable_ssh', 'run'];
     if (!allowed.includes(type)) return sendError(res, 400, '不支持的命令');
     if (type === 'run' && !body?.command) return sendError(res, 400, '缺少命令内容');
     const connected = collector.isConnected(rig.id);
@@ -1122,7 +1124,7 @@ function commandLabel(type) {
     start: '启动矿工', stop: '停止矿工', restart: '重启矿工', reboot: '重启矿机',
     shutdown: '关机', apply_oc: '应用超频', reset_oc: '恢复默认频率',
     update_agent: '更新采集端', update_miner: '升级挖矿程序', update_system: '升级系统组件',
-    rollback_miner: '回滚矿工版本', sync_config: '同步配置', run: '执行自定义命令',
+    rollback_miner: '回滚矿工版本', sync_config: '同步配置', enable_ssh: '开启 SSH 服务', run: '执行自定义命令',
   }[type] || type;
 }
 
