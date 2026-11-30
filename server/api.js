@@ -81,6 +81,17 @@ export function createApi(ctx) {
       }
       c.accepted += num(r.accepted) ?? 0;
       c.rejected += num(r.rejected) ?? 0;
+      // 双挖：副币种算力与份额并入对应币种，收益估算自动包含主+副；
+      // 功耗仍只算在主币种里，避免同一台机器的电费扣两遍。
+      if (r.secondary_flight_sheet_id && r.secondary_coin) {
+        const sc = (byCoin[r.secondary_coin] ||= {
+          coin: r.secondary_coin, name: registry[r.secondary_coin]?.name || r.secondary_coin,
+          rigs: 0, online: 0, hashrate: 0, power: 0, accepted: 0, rejected: 0,
+        });
+        if (r.online) sc.hashrate += num(r.secondary_hashrate) ?? 0;
+        sc.accepted += num(r.secondary_accepted) ?? 0;
+        sc.rejected += num(r.secondary_rejected) ?? 0;
+      }
     }
     const totals = { rigs: rigs.length, online: rigs.filter((r) => r.online).length, hashrate: 0, power: 0, accepted: 0, rejected: 0 };
     for (const c of Object.values(byCoin)) {
@@ -144,9 +155,11 @@ export function createApi(ctx) {
     if (!rig) return sendError(res, 404, '矿机不存在');
     const raw = db.rigById(req.params.id);
     const sheet = raw.flight_sheet_id ? db.getFlightSheet(raw.flight_sheet_id) : null;
+    const secondarySheet = raw.secondary_flight_sheet_id ? db.getFlightSheet(raw.secondary_flight_sheet_id) : null;
     sendJson(res, 200, {
       rig,
       flightSheet: sheet ? { ...sheet, config: safeJson(sheet.config) } : null,
+      secondaryFlightSheet: secondarySheet ? { ...secondarySheet, config: safeJson(secondarySheet.config) } : null,
       commands: db.db.prepare('SELECT * FROM commands WHERE rig_id = ? ORDER BY created_at DESC LIMIT 20').all(req.params.id),
       events: db.listEvents({ rigId: req.params.id, limit: 30 }),
       alerts: db.db.prepare('SELECT * FROM alerts WHERE rig_id = ? ORDER BY created_at DESC LIMIT 20').all(req.params.id),
@@ -180,6 +193,21 @@ export function createApi(ctx) {
       const sheet = body.flightSheetId ? db.getFlightSheet(body.flightSheetId) : null;
       if (sheet) patch.coin = sheet.coin;
     }
+    if (body.secondaryFlightSheetId !== undefined) {
+      const sheet = body.secondaryFlightSheetId ? db.getFlightSheet(body.secondaryFlightSheetId) : null;
+      if (body.secondaryFlightSheetId && !sheet) return sendError(res, 400, '副飞行表不存在');
+      if (sheet) {
+        patch.secondary_flight_sheet_id = sheet.id;
+        patch.secondary_coin = sheet.coin;
+      } else {
+        patch.secondary_flight_sheet_id = null;
+        patch.secondary_coin = null;
+        patch.secondary_hashrate = null;
+        patch.secondary_miner_name = null;
+        patch.secondary_miner_state = null;
+        patch.secondary_pool_url = null;
+      }
+    }
     if (body.fingerprint !== undefined) {
       const fp = body.fingerprint ? String(body.fingerprint).slice(0, 64) : null;
       if (fp) {
@@ -191,7 +219,7 @@ export function createApi(ctx) {
       }
     }
     db.updateRig(rig.id, patch);
-    if (['name', 'enabled', 'maintenance', 'flight_sheet_id', 'coin'].some((k) => patch[k] !== undefined)) {
+    if (['name', 'enabled', 'maintenance', 'flight_sheet_id', 'secondary_flight_sheet_id', 'coin'].some((k) => patch[k] !== undefined)) {
       collector.pushConfig(rig.id);
     }
     db.addEvent({ level: 'info', category: 'rig', rigId: rig.id, rigName: patch.name || rig.name, message: '更新矿机设置' });
@@ -249,7 +277,11 @@ export function createApi(ctx) {
     const ids = Array.isArray(body?.ids) ? body.ids : [];
     const action = String(body?.action || '');
     if (!ids.length) return sendError(res, 400, '请选择矿机');
-    const patched = { group: body?.group, coin: body?.coin, flightSheetId: body?.flightSheetId, enabled: body?.enabled, maintenance: body?.maintenance };
+    const patched = {
+      group: body?.group, coin: body?.coin, flightSheetId: body?.flightSheetId,
+      secondaryFlightSheetId: body?.secondaryFlightSheetId,
+      enabled: body?.enabled, maintenance: body?.maintenance,
+    };
     let n = 0;
     for (const id of ids) {
       const rig = db.rigById(id);
@@ -270,6 +302,16 @@ export function createApi(ctx) {
         if (patched.flightSheetId && db.getFlightSheet(patched.flightSheetId)) {
           patch.flight_sheet_id = patched.flightSheetId;
           patch.coin = db.getFlightSheet(patched.flightSheetId).coin;
+        }
+        if (patched.secondaryFlightSheetId !== undefined) {
+          const secSheet = patched.secondaryFlightSheetId ? db.getFlightSheet(patched.secondaryFlightSheetId) : null;
+          if (secSheet) {
+            patch.secondary_flight_sheet_id = secSheet.id;
+            patch.secondary_coin = secSheet.coin;
+          } else if (!patched.secondaryFlightSheetId) {
+            patch.secondary_flight_sheet_id = null;
+            patch.secondary_coin = null;
+          }
         }
         db.updateRig(id, patch);
         collector.pushConfig(id);
@@ -352,8 +394,10 @@ export function createApi(ctx) {
       isDefault: body.isDefault ? 1 : 0,
     });
     db.addEvent({ level: 'info', category: 'config', message: `保存飞行表「${sheet.name}」` });
-    // 把更新后的配置推送给使用该飞行表的矿机
-    for (const rig of db.listRigs()) if (rig.flight_sheet_id === sheet.id) collector.pushConfig(rig.id);
+    // 把更新后的配置推送给使用该飞行表的矿机（主/副槽位都要）
+    for (const rig of db.listRigs()) {
+      if (rig.flight_sheet_id === sheet.id || rig.secondary_flight_sheet_id === sheet.id) collector.pushConfig(rig.id);
+    }
     sendJson(res, 200, { flightSheet: { ...sheet, config: safeJson(sheet.config) } });
   });
 
@@ -361,7 +405,22 @@ export function createApi(ctx) {
     const sheet = db.getFlightSheet(req.params.id);
     if (!sheet) return sendError(res, 404, '飞行表不存在');
     db.deleteFlightSheet(sheet.id);
-    for (const rig of db.listRigs()) if (rig.flight_sheet_id === sheet.id) db.updateRig(rig.id, { flight_sheet_id: null });
+    for (const rig of db.listRigs()) {
+      const patch = {};
+      if (rig.flight_sheet_id === sheet.id) patch.flight_sheet_id = null;
+      if (rig.secondary_flight_sheet_id === sheet.id) {
+        patch.secondary_flight_sheet_id = null;
+        patch.secondary_coin = null;
+        patch.secondary_hashrate = null;
+        patch.secondary_miner_name = null;
+        patch.secondary_miner_state = null;
+        patch.secondary_pool_url = null;
+      }
+      if (Object.keys(patch).length) {
+        db.updateRig(rig.id, patch);
+        collector.pushConfig(rig.id);
+      }
+    }
     db.addEvent({ level: 'warn', category: 'config', message: `删除飞行表「${sheet.name}」` });
     sendJson(res, 200, { ok: true });
   });

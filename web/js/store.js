@@ -65,15 +65,15 @@ class Store {
       power,
       tempMax: temps.length ? Math.max(...temps) : null,
       byCoin: ['XMR', 'PRL'].map((coin) => {
-        const list = rigs.filter((r) => r.coin === coin);
+        // 双挖：主/副币种都算在该币种的矿机列表里；同一台机器只算一次在线
+        const list = rigs.filter((r) => r.coin === coin || (r.secondary_flight_sheet_id && r.secondary_coin === coin));
         const on = list.filter((r) => r.online);
-        return {
-          coin,
-          rigs: list.length,
-          online: on.length,
-          hashrate: on.reduce((s, r) => s + (Number(r.total_hashrate) || 0), 0),
-          power: on.reduce((s, r) => s + (Number(r.power_w) || 0), 0),
-        };
+        const hashrate = on.reduce((s, r) => s
+          + (r.coin === coin ? Number(r.total_hashrate) || 0 : 0)
+          + (r.secondary_flight_sheet_id && r.secondary_coin === coin ? Number(r.secondary_hashrate) || 0 : 0), 0);
+        // 功耗仍只按主币种统计，避免双挖机器电费扣两遍
+        const power = rigs.filter((r) => r.online && r.coin === coin).reduce((s, r) => s + (Number(r.power_w) || 0), 0);
+        return { coin, rigs: list.length, online: new Set(on.map((r) => r.id)).size, hashrate, power };
       }),
     };
   }

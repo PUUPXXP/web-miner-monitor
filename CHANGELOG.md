@@ -2,6 +2,21 @@
 
 本文件记录 `web-miner-monitor`（矿机监控中心与采集端）的所有版本变更。
 
+## v1.4.0 (2026-12-01)
+
+### 新增
+- **矿机双挖（Dual Mining）**：一台矿机可同时运行主/副两个挖矿程序（例如 GPU 挖 PRL + CPU 挖 XMR），两个槽位各自绑定飞行表、独立进程、独立日志、独立看门狗与独立份额统计。
+  - **数据库层**（`server/db.js`）：`rigs` 表自动迁移新增 `secondary_flight_sheet_id`、`secondary_coin`、`secondary_hashrate`、`secondary_miner_name`、`secondary_miner_state`、`secondary_pool_url`、`secondary_accepted`、`secondary_rejected` 8 列；`updateRig()` 同步放行。
+  - **服务端采集与 API**（`server/collector.js`、`server/api.js`）：配置下发新增 `secondaryFlightSheet`；遥测新增 `secondaryMiner`（含币种）与 `secondaryLogs`；副矿工份额独立增量累计，离线时副矿工状态置 `unknown`；`/api/overview` 将副币种算力与份额并入对应 `byCoin`，日预估收益自动合并主+副，功耗仍只算在主币种避免电费重复扣除；矿机详情返回 `secondaryFlightSheet`，`PATCH /api/rigs/:id`、`POST /api/rigs/bulk` 支持 `secondaryFlightSheetId`，删除飞行表同时清理主/副槽位引用。
+  - **采集端双进程引擎**（`agent/miner.js`、`agent/agent.js`）：`MinerRunner` 支持自定义日志名，副矿工写入 `miner-secondary.log`；主/副飞行表分别比对哈希，改副表不中断主矿工；副矿工同样自动中转下载缺失矿工；副矿工 API 端口与主矿工冲突时自动 +1 并重新生成启动参数；`start`/`stop`/`restart` 命令支持 `payload.slot`（`primary`/`secondary`/缺省双槽位）；心跳并行刷新主/副矿工与看门狗并上报 `secondaryMiner`/`secondaryLogs`；退出时同时停止两个矿工。
+  - **前端控制台**（`web/js/store.js`、`web/js/pages/dashboard.js`、`web/js/pages/rig.js`、`web/js/pages/flight-sheets.js`）：机群按币种统计纳入副币种算力（在线矿机按 ID 去重，功耗不重复计）；矿机卡片/列表显示 `+ 副币种` 标签与副算力；币种筛选支持主/副币种；矿机详情显示副矿工信息卡、副算力与独立的重启/停止副矿工按钮，并可分开查看主/副日志；设置页新增「副飞行表（双挖，可选）」；飞行表使用数统计主/副槽位，分配弹窗支持选择主/副飞行表槽位。
+- 采集端版本号升级至 **v1.4.0**。
+
+### 兼容
+- 100% 向后兼容单挖矿机：未配置副飞行表时不下发、不启动副矿工，相关字段保持 `null`/`0`，旧版控制台与采集端交互不受影响。
+
+---
+
 ## v1.3.4 (2026-12-01)
 
 ### 修复

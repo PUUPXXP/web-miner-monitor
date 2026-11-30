@@ -282,10 +282,11 @@ function parseLog(file) {
 }
 
 export class MinerRunner {
-  constructor({ workDir, log, platform }) {
+  constructor({ workDir, log, platform, logName = 'miner.log' }) {
     this.workDir = workDir;
     this.log = log;
     this.platform = platform; // 平台能力（Windows/Linux）
+    this.logName = logName;   // 主/副矿工各写独立日志，便于双挖排查
     this.proc = null;
     this.state = 'stopped';
     this.profile = null;
@@ -331,7 +332,7 @@ export class MinerRunner {
   logPath() {
     const dir = path.join(this.workDir, 'logs', 'miner');
     fs.mkdirSync(dir, { recursive: true });
-    return path.join(dir, 'miner.log');
+    return path.join(dir, this.logName);
   }
 
   start(profile) {

@@ -140,8 +140,10 @@ async function register() {
 // ───────── 采集端状态 ─────────
 const ctx = {
   config: null,          // 服务器下发的配置
-  profile: null,         // 解析后的矿工启动参数
+  profile: null,         // 解析后的矿工启动参数（主矿工）
   profileHash: null,
+  secondaryProfile: null,      // 副矿工（双挖）启动参数
+  secondaryProfileHash: null,
   gpuVendor: 'none',
   gpuCount: 0,
   gpuError: null,
@@ -153,6 +155,9 @@ const ctx = {
 
 const runner = new MinerRunner({ workDir: config.workDir, log: logger, platform });
 const watchdog = new Watchdog({ log: logger, runner });
+// 双挖：副矿工使用独立的进程、日志与看门狗
+const secondaryRunner = new MinerRunner({ workDir: config.workDir, log: logger, platform, logName: 'miner-secondary.log' });
+const secondaryWatchdog = new Watchdog({ log: logger, runner: secondaryRunner });
 const updater = new Updater({
   config,
   log: logger,
@@ -216,12 +221,19 @@ async function resetOcForGpu(i) {
   }
 }
 
-function resolveProfile(serverCfg) {
-  const sheet = serverCfg?.flightSheet;
+function resolveProfile(serverCfg, sheet = serverCfg?.flightSheet, avoidPort = null) {
   if (!sheet?.config) return null;
   const rigName = serverCfg.name || config.name || os.hostname();
-  const p = runner.resolveProfile(sheet, rigName);
+  let p = runner.resolveProfile(sheet, rigName);
   if (!p) return null;
+
+  // 双挖端口冲突：副矿工与主矿工的默认 API 端口相同时自动 +1，并重新生成启动参数
+  if (avoidPort != null && Number(p.apiPort) === Number(avoidPort)) {
+    const nextPort = Number(avoidPort) + 1;
+    logger.info(`副矿工 API 端口 ${p.apiPort} 与主矿工冲突，自动改用 ${nextPort}`);
+    p = runner.resolveProfile({ ...sheet, config: { ...sheet.config, apiPort: nextPort } }, rigName);
+    if (!p) return null;
+  }
 
   // 1) 版本化布局优先：<minerPath>/<minerId>/current/<exe>
   const binName = path.basename(p.exe);
@@ -275,10 +287,12 @@ async function ensureMinerBinary(profile, { bypassCooldown = false } = {}) {
   return profile;
 }
 
-/** 应用服务器下发的配置；配置变化时按需重启矿工 */
+/** 应用服务器下发的配置；主/副两个槽位独立比对哈希，改副表不中断主矿工 */
 async function applyServerConfig(serverCfg, { force = false } = {}) {
   if (!serverCfg) return;
   ctx.config = serverCfg;
+
+  // 主矿工（保持原有行为，单挖兼容）
   const nextProfile = resolveProfile(serverCfg);
   const nextHash = nextProfile ? sha256(JSON.stringify({ ...nextProfile, exe: nextProfile.exe })) : null;
   const changed = nextHash !== ctx.profileHash;
@@ -287,42 +301,64 @@ async function applyServerConfig(serverCfg, { force = false } = {}) {
     ctx.profileHash = nextHash;
     logger.info(`飞行表配置已更新：${nextProfile ? `${nextProfile.miner} @ ${nextProfile.poolUrl ?? ''}` : '（无）'}`);
   }
-  if (!nextProfile) {
+
+  // 副矿工（双挖）：独立哈希 + 独立启停；端口与主矿工冲突时自动 +1
+  const nextSecondary = resolveProfile(serverCfg, serverCfg.secondaryFlightSheet, nextProfile?.apiPort ?? null);
+  const nextSecondaryHash = nextSecondary ? sha256(JSON.stringify({ ...nextSecondary, exe: nextSecondary.exe })) : null;
+  const secondaryChanged = nextSecondaryHash !== ctx.secondaryProfileHash;
+  ctx.secondaryProfile = nextSecondary;
+  if (secondaryChanged) {
+    ctx.secondaryProfileHash = nextSecondaryHash;
+    logger.info(`副飞行表配置已更新：${nextSecondary ? `${nextSecondary.miner} @ ${nextSecondary.poolUrl ?? ''}` : '（无）'}`);
+  }
+
+  const shouldRun = !!serverCfg.enabled && !serverCfg.maintenance;
+  await applyMinerSlot({
+    runner, profile: nextProfile, changed, shouldRun, force,
+    label: '矿工', maintenance: serverCfg.maintenance, overclock: true,
+  });
+  await applyMinerSlot({
+    runner: secondaryRunner, profile: nextSecondary, changed: secondaryChanged, shouldRun, force,
+    label: '副矿工', maintenance: serverCfg.maintenance, overclock: false,
+  });
+}
+
+/** 单个挖矿槽位的启停/重启逻辑（主矿工与副矿工共用） */
+async function applyMinerSlot({ runner, profile, changed, shouldRun, force, label, maintenance = false, overclock = false }) {
+  if (!profile) {
     if (runner.state === 'running' || runner.state === 'starting') {
-      logger.warn('未分配飞行表，停止矿工');
+      logger.warn(`未分配飞行表，停止${label}`);
       await runner.stop();
     }
     return;
   }
-  const shouldRun = !!serverCfg.enabled && !serverCfg.maintenance;
   if (!shouldRun) {
     if (runner.state === 'running' || runner.state === 'starting') {
-      logger.info(serverCfg.maintenance ? '矿机进入维护模式，停止矿工' : '矿机已禁用，停止矿工');
+      logger.info(maintenance ? `矿机进入维护模式，停止${label}` : `矿机已禁用，停止${label}`);
       await runner.stop();
     }
     return;
   }
-  if (changed && nextProfile.autoStart !== false) {
-    await ensureMinerBinary(nextProfile);
-    if (runner.state === 'running' || runner.state === 'starting' || force) {
-      logger.info('配置变化，重启矿工以生效');
-      try {
-        await runner.stop();
-        await sleep(1000);
-        await runner.start(nextProfile);
-        await applyOverclock(nextProfile);
-      } catch (e) {
-        logger.error(`应用新配置失败: ${e.message}`);
-        try { await api('POST', '/api/agent/event', { level: 'error', message: `应用飞行表失败: ${e.message}` }); } catch { /* ignore */ }
-      }
-    } else if (nextProfile.autoStart !== false) {
-      try {
-        await runner.start(nextProfile);
-        await applyOverclock(nextProfile);
-      } catch (e) {
-        logger.error(`启动矿工失败: ${e.message}`);
-        try { await api('POST', '/api/agent/event', { level: 'error', message: `启动矿工失败: ${e.message}` }); } catch { /* ignore */ }
-      }
+  if (!changed || profile.autoStart === false) return;
+  await ensureMinerBinary(profile); // 副矿工同样支持服务器中转自动下载缺失矿工
+  if (runner.state === 'running' || runner.state === 'starting' || force) {
+    logger.info(`配置变化，重启${label}以生效`);
+    try {
+      await runner.stop();
+      await sleep(1000);
+      await runner.start(profile);
+      if (overclock) await applyOverclock(profile);
+    } catch (e) {
+      logger.error(`应用${label}新配置失败: ${e.message}`);
+      try { await api('POST', '/api/agent/event', { level: 'error', message: `应用${label}飞行表失败: ${e.message}` }); } catch { /* ignore */ }
+    }
+  } else {
+    try {
+      await runner.start(profile);
+      if (overclock) await applyOverclock(profile);
+    } catch (e) {
+      logger.error(`启动${label}失败: ${e.message}`);
+      try { await api('POST', '/api/agent/event', { level: 'error', message: `启动${label}失败: ${e.message}` }); } catch { /* ignore */ }
     }
   }
 }
@@ -353,27 +389,52 @@ async function applyOverclock(profile) {
 // ───────── 命令执行 ─────────
 async function execCommand(cmd) {
   const out = { id: cmd.id, type: cmd.type, ok: true, output: '' };
+  // payload.slot：primary 只动主矿工，secondary 只动副矿工，缺省则主+副一起
+  const slot = cmd.payload?.slot === 'primary' || cmd.payload?.slot === 'secondary' ? cmd.payload.slot : null;
+  const slots = slot ? [slot] : ['primary', 'secondary'];
+  const slotInfo = (s) => s === 'primary'
+    ? { runner, profile: ctx.profile, label: '主矿工' }
+    : { runner: secondaryRunner, profile: ctx.secondaryProfile, label: '副矿工' };
   try {
     switch (cmd.type) {
       case 'start': {
-        if (!ctx.profile) throw new Error('尚未分配飞行表');
-        await ensureMinerBinary(ctx.profile, { bypassCooldown: true });
-        const r = await runner.start(ctx.profile);
-        out.output = r.already ? '矿工已在运行' : `已启动 PID ${r.pid}`;
-        await applyOverclock(ctx.profile);
+        if (slot && !slotInfo(slot).profile) throw new Error(slot === 'secondary' ? '尚未分配副飞行表' : '尚未分配飞行表');
+        const parts = [];
+        for (const s of slots) {
+          const info = slotInfo(s);
+          if (!info.profile) continue;
+          await ensureMinerBinary(info.profile, { bypassCooldown: true });
+          const r = await info.runner.start(info.profile);
+          parts.push(`${info.label}${r.already ? '已在运行' : `已启动 PID ${r.pid}`}`);
+          if (s === 'primary') await applyOverclock(info.profile);
+        }
+        if (!parts.length) throw new Error('尚未分配飞行表');
+        out.output = parts.join('；');
         break;
       }
       case 'stop': {
-        const r = await runner.stop();
-        out.output = `已停止（结束 ${r.killed} 个进程）`;
+        const parts = [];
+        for (const s of slots) {
+          const r = s === 'primary' ? runner : secondaryRunner;
+          const res = await r.stop();
+          parts.push(`${s === 'primary' ? '主' : '副'}矿工已停止（结束 ${res.killed} 个进程）`);
+        }
+        out.output = parts.join('；');
         break;
       }
       case 'restart': {
-        if (!ctx.profile) throw new Error('尚未分配飞行表');
-        await ensureMinerBinary(ctx.profile, { bypassCooldown: true });
-        const r = await runner.restart(ctx.profile);
-        out.output = `已重启 PID ${r.pid}`;
-        await applyOverclock(ctx.profile);
+        if (slot && !slotInfo(slot).profile) throw new Error(slot === 'secondary' ? '尚未分配副飞行表' : '尚未分配飞行表');
+        const parts = [];
+        for (const s of slots) {
+          const info = slotInfo(s);
+          if (!info.profile) continue;
+          await ensureMinerBinary(info.profile, { bypassCooldown: true });
+          const r = await info.runner.restart(info.profile);
+          parts.push(`${info.label}已重启 PID ${r.pid}`);
+          if (s === 'primary') await applyOverclock(info.profile);
+        }
+        if (!parts.length) throw new Error('尚未分配飞行表');
+        out.output = parts.join('；');
         break;
       }
       case 'sync_config': {
@@ -787,8 +848,10 @@ function osDescription() {
 
 // ───────── 心跳 ─────────
 async function buildStats() {
-  const [sys, gpu] = await Promise.all([collectSystem(), readGpus()]);
-  let refresh = await runner.refresh();
+  // 主/副矿工并行刷新，避免双挖时心跳耗时翻倍
+  const [sys, gpu, refresh, secRefresh] = await Promise.all([
+    collectSystem(), readGpus(), runner.refresh(), secondaryRunner.refresh(),
+  ]);
   // 首次启动时给矿工一点时间初始化（API 就绪），避免第一次上报算力为空
   if (runner.state === 'starting' && !runner.statsReady) {
     const wait = hasFlag('--once') ? 1_500 : 6_000;
@@ -796,21 +859,34 @@ async function buildStats() {
     if (num(refresh.stats?.hashrate) !== null) runner.statsReady = true;
   }
   const profile = ctx.profile;
+  const secProfile = ctx.secondaryProfile;
   const stats = refresh.stats || {};
+  const secStats = secRefresh.stats || {};
   const minerState = refresh.state;
+  const secMinerState = secRefresh.state;
   const hash = num(stats.hashrate) ?? null;
+  const secHash = num(secStats.hashrate) ?? null;
 
   const tempMax = gpu.gpus.map((g) => num(g.temp)).filter((v) => v !== null);
   const highestTemp = tempMax.length ? Math.max(...tempMax) : null;
 
-  // 看门狗
-  const wdResult = await watchdog.check({
-    profile,
-    minerState,
-    stats: { hashrate: hash },
-    tempMax: highestTemp,
-    enabled: !!(ctx.config?.enabled && !ctx.config?.maintenance && profile),
-  });
+  // 看门狗：主矿工按 GPU 温度保护；副矿工（多为 CPU）不受 GPU 过热影响
+  const [wdResult, secWdResult] = await Promise.all([
+    watchdog.check({
+      profile,
+      minerState,
+      stats: { hashrate: hash },
+      tempMax: highestTemp,
+      enabled: !!(ctx.config?.enabled && !ctx.config?.maintenance && profile),
+    }),
+    secondaryWatchdog.check({
+      profile: secProfile,
+      minerState: secMinerState,
+      stats: { hashrate: secHash },
+      tempMax: null,
+      enabled: !!(secProfile && ctx.config?.enabled && !ctx.config?.maintenance),
+    }),
+  ]);
   if (wdResult.action === 'stopped-hot') {
     try { await api('POST', '/api/agent/event', { level: 'warn', message: `过热保护：${wdResult.detail}` }); } catch { /* ignore */ }
   }
@@ -839,6 +915,35 @@ async function buildStats() {
   };
   if (!shouldRun) miner = { ...miner, hashrate: 0, hashrate10s: 0, hashrate1m: 0, hashrate15m: 0 };
 
+  // 副矿工（双挖）：未配置副飞行表时上报 null，单挖矿机完全不受影响
+  let secondaryMiner = null;
+  if (secProfile) {
+    const secShouldRun = !!(ctx.config?.enabled && !ctx.config?.maintenance);
+    secondaryMiner = {
+      minerId: secProfile.miner || '',
+      name: secProfile.miner ? (MINERS[secProfile.miner]?.name || secProfile.miner) : '',
+      coin: secProfile.coin || '',
+      state: secShouldRun ? secMinerState : 'stopped',
+      algo: secProfile.algo || '',
+      pool: secProfile.poolUrl || '',
+      walletHint: secProfile.poolUser ? String(secProfile.poolUser).slice(0, 8) + '…' : '',
+      hashrate: secHash,
+      hashrate10s: num(secStats.hashrate10s),
+      hashrate1m: num(secStats.hashrate1m),
+      hashrate15m: num(secStats.hashrate15m),
+      accepted: num(secStats.accepted),
+      rejected: num(secStats.rejected),
+      uptimeSec: num(secStats.uptimeSec) ?? (secondaryRunner.startedAt ? Math.round((now() - secondaryRunner.startedAt) / 1000) : null),
+      pid: secRefresh.pid,
+      lastError: secondaryRunner.lastError || secStats.lastError || null,
+      version: secProfile.version || secondaryRunner.profile?.version || null,
+      minerVersions: updater.installedVersions(),
+      gpus: secStats.gpus || null,
+      perGpuDetail: secStats.perGpuDetail || null,
+    };
+    if (!secShouldRun) secondaryMiner = { ...secondaryMiner, hashrate: 0, hashrate10s: 0, hashrate1m: 0, hashrate15m: 0 };
+  }
+
   // 可用升级（带 5 分钟缓存，避免每次心跳都请求）
   const available = await refreshAvailableUpdates(miner.minerVersions);
 
@@ -850,6 +955,8 @@ async function buildStats() {
     gpus: gpu.gpus,
     gpuError: ctx.gpuError,
     miner,
+    secondaryMiner,
+    secondaryLogs: secondaryRunner.logs || [],
     availableUpdates: available,
     watchdog: {
       restarts: watchdog.restarts,
@@ -939,8 +1046,11 @@ async function mainLoop() {
   }
 }
 
-process.on('SIGINT', () => { running = false; runner.stop().finally(() => process.exit(0)); });
-process.on('SIGTERM', () => { running = false; runner.stop().finally(() => process.exit(0)); });
+async function stopAllMiners() {
+  await Promise.allSettled([runner.stop(), secondaryRunner.stop()]);
+}
+process.on('SIGINT', () => { running = false; stopAllMiners().finally(() => process.exit(0)); });
+process.on('SIGTERM', () => { running = false; stopAllMiners().finally(() => process.exit(0)); });
 process.on('uncaughtException', (e) => logger.error(`未捕获异常: ${e.stack || e.message}`));
 process.on('unhandledRejection', (e) => logger.error(`未处理 Promise 拒绝: ${e?.stack || e}`));
 
@@ -1009,7 +1119,7 @@ async function checkMode() {
       logger.error(`单次上报失败: ${e.message}`);
       process.exitCode = 1;
     }
-    await runner.stop().catch(() => {});
+    await stopAllMiners();
     setTimeout(() => process.exit(process.exitCode || 0), 200);
     return;
   }

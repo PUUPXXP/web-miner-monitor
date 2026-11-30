@@ -143,8 +143,11 @@ export function DashboardPage(root, props = {}) {
     const sel = h('select', { class: 'select', style: { width: 'auto', minWidth: '120px' }, onchange: (e) => { groupFilter = e.target.value; scheduleRender(); } },
       ...groups.map((g) => h('option', { value: g, selected: g === groupFilter }, g === '全部' ? '全部分组' : g)),
     );
+    // 双挖：副币种也进入筛选列表
+    const coinOptions = ['全部', ...new Set(s.rigs.flatMap((r) => [r.coin, r.secondary_flight_sheet_id ? r.secondary_coin : null].filter(Boolean)))];
+    if (!coinOptions.includes(coinFilter)) coinFilter = '全部';
     const coinSel = h('select', { class: 'select', style: { width: 'auto' }, onchange: (e) => { coinFilter = e.target.value; scheduleRender(); } },
-      ...['全部', 'XMR', 'PRL'].map((c) => h('option', { value: c, selected: c === coinFilter }, c === '全部' ? '全部币种' : c)),
+      ...coinOptions.map((c) => h('option', { value: c, selected: c === coinFilter }, c === '全部' ? '全部币种' : c)),
     );
     const input = h('input', {
       class: 'input', style: { width: '200px' }, placeholder: '搜索矿机名称 / IP…', value: search,
@@ -160,7 +163,7 @@ export function DashboardPage(root, props = {}) {
   function filteredRigs() {
     return store.get().rigs.filter((r) => {
       if (groupFilter !== '全部' && r.group_name !== groupFilter) return false;
-      if (coinFilter !== '全部' && r.coin !== coinFilter) return false;
+      if (coinFilter !== '全部' && r.coin !== coinFilter && !(r.secondary_flight_sheet_id && r.secondary_coin === coinFilter)) return false;
       if (search) {
         const q = search.toLowerCase();
         if (!`${r.name} ${r.agent_ip} ${r.gpu_summary}`.toLowerCase().includes(q)) return false;
@@ -215,6 +218,7 @@ export function DashboardPage(root, props = {}) {
         ),
         h('div', { class: 'rig-meta' },
           coinTag(rig.coin),
+          rig.secondary_flight_sheet_id && rig.secondary_coin ? h('span', { class: 'badge badge-muted', title: '双挖副币种' }, `+ ${rig.secondary_coin}`) : null,
           h('span', {}, rig.group_name || '默认分组'),
           rig.agent_ip ? h('span', { class: 'mono' }, rig.agent_ip) : null,
           online ? h('span', {}, fmtAgo(rig.last_seen)) : h('span', { style: { color: 'var(--danger)' } }, '离线 ' + fmtAgo(rig.last_seen)),
@@ -227,6 +231,12 @@ export function DashboardPage(root, props = {}) {
       h('span', { class: 'unit' }, hashUnit || 'H/s'),
       h('span', { class: 'coin' }, coinTag(rig.coin)),
     ));
+    if (rig.secondary_flight_sheet_id && rig.secondary_coin) {
+      card.appendChild(h('div', { class: 'dim', style: { fontSize: '12px', padding: '2px 0 6px' } },
+        `副算力（${rig.secondary_coin}）：`, h('b', { class: 'mono' }, fmtHash(rig.secondary_hashrate || 0)),
+        rig.secondary_miner_state ? h('span', { style: { marginLeft: '8px' } }, `· ${rig.secondary_miner_state}`) : null,
+      ));
+    }
     if (gpus.length) {
       card.appendChild(h('div', { class: 'mini-gpus' }, ...gpus.slice(0, 4).map((g) => h('div', { class: 'mini-gpu' },
         h('span', { class: 'gname' }, `${g.index} · ${g.name}`),
@@ -274,8 +284,10 @@ export function DashboardPage(root, props = {}) {
       h('tbody', {}, ...rigs.map((r) => h('tr', {},
         h('td', {}, h('a', { href: `#/rig/${r.id}`, style: { fontWeight: '600' } }, r.name)),
         h('td', { class: 'dim' }, r.group_name),
-        h('td', {}, coinTag(r.coin)),
-        h('td', { class: 'num' }, fmtHash(r.total_hashrate || 0)),
+        h('td', {}, coinTag(r.coin),
+          r.secondary_flight_sheet_id && r.secondary_coin ? h('span', { class: 'badge badge-muted', style: { marginLeft: '4px' }, title: '双挖副币种' }, `+ ${r.secondary_coin}`) : null),
+        h('td', { class: 'num' }, fmtHash(r.total_hashrate || 0),
+          r.secondary_flight_sheet_id && r.secondary_coin ? h('div', { class: 'dim', style: { fontSize: '11px' } }, `副 ${fmtHash(r.secondary_hashrate || 0)}`) : null),
         h('td', { class: 'num' }, r.gpu_count || '—'),
         h('td', { class: `num ${tempClass(r.temp_max)}` }, r.temp_max != null ? Math.round(r.temp_max) + '°C' : '—'),
         h('td', { class: 'num' }, fmtPower(r.power_w)),

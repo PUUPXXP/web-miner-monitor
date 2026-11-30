@@ -232,6 +232,11 @@ export class DB {
       ['gpu_summary', 'TEXT'], ['temp_max', 'REAL'], ['fan_max', 'REAL'],
       ['wallet_hint', 'TEXT'], ['fingerprint', 'TEXT'],
       ['miner_versions', 'TEXT'], ['update_state', 'TEXT'], ['os_image_version', 'TEXT'],
+      // 双挖（主/副两个矿工）
+      ['secondary_flight_sheet_id', 'TEXT'], ['secondary_coin', 'TEXT'],
+      ['secondary_hashrate', 'REAL'], ['secondary_miner_name', 'TEXT'],
+      ['secondary_miner_state', 'TEXT'], ['secondary_pool_url', 'TEXT'],
+      ['secondary_accepted', 'INTEGER NOT NULL DEFAULT 0'], ['secondary_rejected', 'INTEGER NOT NULL DEFAULT 0'],
     ];
     const cmdCols = this.db.prepare('PRAGMA table_info(commands)').all().map((c) => c.name);
     if (!cmdCols.includes('claimed_at')) this.db.exec('ALTER TABLE commands ADD COLUMN claimed_at INTEGER');
@@ -355,6 +360,8 @@ export class DB {
       'total_hashrate', 'power_w', 'temp_max', 'fan_max', 'miner_name', 'miner_state', 'pool_url',
       'uptime_sec', 'agent_ip', 'accepted', 'rejected', 'watchdog_restarts', 'wallet_hint', 'fingerprint',
       'miner_versions', 'update_state', 'os_image_version',
+      'secondary_flight_sheet_id', 'secondary_coin', 'secondary_hashrate', 'secondary_miner_name',
+      'secondary_miner_state', 'secondary_pool_url', 'secondary_accepted', 'secondary_rejected',
     ];
     const sets = [];
     const vals = [];

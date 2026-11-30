@@ -65,6 +65,7 @@ export function RigPage(root, { params }) {
             h('h2', { style: { margin: 0, fontSize: '22px' } }, rig.name),
             statusBadge(rig),
             coinTag(rig.coin),
+            rig.secondary_flight_sheet_id && rig.secondary_coin ? h('span', { class: 'badge badge-muted', title: '双挖副币种' }, `+ ${rig.secondary_coin}`) : null,
           ),
           h('div', { class: 'flex', style: { gap: '14px', marginTop: '6px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--text-3)' } },
             h('span', {}, `分组：${rig.group_name || '—'}`),
@@ -75,6 +76,7 @@ export function RigPage(root, { params }) {
           ),
           h('div', { class: 'flex', style: { gap: '18px', marginTop: '12px', flexWrap: 'wrap' } },
             miniStat('算力', fmtHash(rig.total_hashrate || 0)),
+            rig.secondary_flight_sheet_id && rig.secondary_coin ? miniStat(`副算力 · ${rig.secondary_coin}`, fmtHash(rig.secondary_hashrate || 0)) : null,
             miniStat('功耗', fmtPower(rig.power_w)),
             miniStat('最高温度', fmtTemp(rig.temp_max), tempClass(rig.temp_max)),
             miniStat('GPU', String(rig.gpu_count || 0)),
@@ -138,6 +140,30 @@ export function RigPage(root, { params }) {
       ),
     ));
 
+    // 副矿工（双挖）：配置了副飞行表才显示
+    if (rig.secondary_flight_sheet_id && rig.secondary_coin) {
+      const sec = live.secondaryMiner || {};
+      const secState = rig.secondary_miner_state || sec.state || '—';
+      right.appendChild(h('div', { class: 'card' },
+        h('div', { class: 'card-title' }, h('span', {}, '副矿工（双挖）'), h('span', { class: 'badge badge-muted', style: { marginLeft: '8px' } }, `+ ${rig.secondary_coin}`)),
+        h('div', { class: 'kv mt-8' },
+          h('span', { class: 'k' }, '状态'), h('span', { class: 'v' }, secState),
+          h('span', { class: 'k' }, '币种'), h('span', { class: 'v' }, sec.coin || rig.secondary_coin),
+          h('span', { class: 'k' }, '矿工'), h('span', { class: 'v' }, rig.secondary_miner_name || sec.name || '—'),
+          h('span', { class: 'k' }, '算法'), h('span', { class: 'v' }, sec.algo || '—'),
+          h('span', { class: 'k' }, '矿池'), h('span', { class: 'v ellipsis', title: rig.secondary_pool_url || sec.pool || '' }, rig.secondary_pool_url || sec.pool || '—'),
+          h('span', { class: 'k' }, '算力'), h('span', { class: 'v' }, fmtHash(rig.secondary_hashrate || sec.hashrate || 0)),
+          h('span', { class: 'k' }, '份额'), h('span', { class: 'v' }, `${fmtNum(sec.accepted, 0)} / ${fmtNum(sec.rejected, 0)}`),
+          h('span', { class: 'k' }, 'PID'), h('span', { class: 'v' }, sec.pid || '—'),
+          h('span', { class: 'k' }, '最近错误'), h('span', { class: 'v', style: { color: sec.lastError ? 'var(--danger)' : 'var(--text-3)' } }, sec.lastError || '无'),
+        ),
+        h('div', { class: 'btn-row mt-14' },
+          h('button', { class: 'btn btn-sm', onclick: () => cmd('restart', { slot: 'secondary' }) }, '↻ 重启副矿工'),
+          h('button', { class: 'btn btn-danger btn-sm', onclick: () => cmd('stop', { slot: 'secondary' }) }, '■ 停止副矿工'),
+        ),
+      ));
+    }
+
     // 系统信息
     right.appendChild(h('div', { class: 'card' },
       h('div', { class: 'card-title' }, '系统'),
@@ -164,14 +190,21 @@ export function RigPage(root, { params }) {
     ));
 
     wrap.append(left, right);
-    // 日志
+    // 日志：主/副矿工各一块，便于双挖排障
     if (live.logs?.length) {
-      wrap.appendChild(h('div', { class: 'card', style: { gridColumn: '1 / -1' } },
-        h('div', { class: 'card-title' }, '矿工日志（最近 40 行）'),
-        h('div', { class: 'logview mt-8' }, ...live.logs.map((l) => h('div', { class: logClass(l) }, l))),
-      ));
+      wrap.appendChild(logCard('主矿工日志（最近 40 行）', live.logs));
+    }
+    if (live.secondaryLogs?.length) {
+      wrap.appendChild(logCard('副矿工日志（最近 40 行）', live.secondaryLogs));
     }
     return wrap;
+  }
+
+  function logCard(title, lines) {
+    return h('div', { class: 'card', style: { gridColumn: '1 / -1' } },
+      h('div', { class: 'card-title' }, title),
+      h('div', { class: 'logview mt-8' }, ...lines.map((l) => h('div', { class: logClass(l) }, l))),
+    );
   }
 
   function gpuCard(g) {
@@ -276,9 +309,11 @@ export function RigPage(root, { params }) {
     const enabled = checkbox('启用自动挖矿', rig.enabled);
     const maintenance = checkbox('维护模式（停止矿工并暂停告警）', rig.maintenance);
     const sheetSel = h('select', { class: 'select' }, h('option', { value: '' }, '不分配飞行表'));
+    const secSheetSel = h('select', { class: 'select' }, h('option', { value: '' }, '不启用双挖（单挖）'));
     form.append(
       field('矿机名称', name), field('分组', group), field('备注', note),
       field('飞行表', sheetSel, '分配后采集端会自动应用对应矿工与矿池配置'),
+      field('副飞行表（双挖，可选）', secSheetSel, '配置后采集端同时运行第二个矿工，例如 GPU 挖 PRL + CPU 挖 XMR'),
       h('div', { class: 'flex', style: { gap: '18px', margin: '6px 0 16px' } }, labelWrap(enabled[0], enabled[1]), labelWrap(maintenance[0], maintenance[1])),
       h('div', { class: 'btn-row' },
         h('button', {
@@ -289,6 +324,7 @@ export function RigPage(root, { params }) {
                 name: name[1].value.trim(), group: group[1].value.trim(), note: note[1].value,
                 enabled: enabled[0].checked, maintenance: maintenance[0].checked,
                 flightSheetId: sheetSel.value || null,
+                secondaryFlightSheetId: secSheetSel.value || null,
               });
               toast('已保存', 'ok');
               await load();
@@ -301,7 +337,10 @@ export function RigPage(root, { params }) {
     setTimeout(async () => {
       try {
         const { flightSheets } = await api.flightSheets();
-        for (const s of flightSheets) sheetSel.appendChild(h('option', { value: s.id, selected: s.id === rig.flight_sheet_id }, `${s.name} (${s.coin})`));
+        for (const s of flightSheets) {
+          sheetSel.appendChild(h('option', { value: s.id, selected: s.id === rig.flight_sheet_id }, `${s.name} (${s.coin})`));
+          secSheetSel.appendChild(h('option', { value: s.id, selected: s.id === rig.secondary_flight_sheet_id }, `${s.name} (${s.coin})`));
+        }
       } catch { /* ignore */ }
     }, 0);
     wrap.appendChild(form);
@@ -378,14 +417,14 @@ export function RigPage(root, { params }) {
     return wrap;
   }
 
-  async function cmd(type) {
+  async function cmd(type, payload) {
     const needConfirm = ['reboot', 'shutdown'].includes(type);
     if (needConfirm) {
       const ok = await confirmDialog({ title: '确认', message: `确定要${type === 'reboot' ? '重启矿机' : '关闭矿机'}吗？`, okText: '执行', danger: true });
       if (!ok) return;
     }
     try {
-      const r = await api.command(rigId, type);
+      const r = await api.command(rigId, type, payload);
       toast(`命令已发送${r.status === 'queued' ? '（离线，排队中）' : ''}`, 'ok');
       setTimeout(load, 2500);
     } catch (e) { toast(e.message, 'err'); }

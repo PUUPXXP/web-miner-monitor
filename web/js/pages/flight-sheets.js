@@ -41,7 +41,8 @@ export function FlightSheetsPage(root, props = {}) {
   function sheetCard(s) {
     const cfg = s.config || {};
     const miner = (data.presets?.miners || []).find((m) => m.id === cfg.miner);
-    const users = store.get().rigs.filter((r) => r.flight_sheet_id === s.id);
+    // 双挖：主/副任一槽位使用该配置都计入使用数
+    const users = store.get().rigs.filter((r) => r.flight_sheet_id === s.id || r.secondary_flight_sheet_id === s.id);
     return h('div', { class: 'card', style: { borderColor: s.is_default ? 'rgba(124,92,255,.45)' : null } },
       h('div', { class: 'flex-between' },
         h('div', { class: 'flex', style: { gap: '8px', minWidth: 0 } },
@@ -318,8 +319,20 @@ export function FlightSheetsPage(root, props = {}) {
     const rigs = store.get().rigs;
     const body = h('div', {});
     body.appendChild(h('p', { class: 'muted', style: { marginTop: 0 } }, `将「${s.name}」分配给：`));
+    const slotSel = h('select', { class: 'select', style: { width: 'auto' }, onchange: () => {
+      for (const c of checks) c.cb.checked = isChecked(c.rig);
+    } },
+      h('option', { value: 'primary' }, '主飞行表'),
+      h('option', { value: 'secondary' }, '副飞行表（双挖）'),
+    );
+    const isChecked = (r) => slotSel.value === 'secondary'
+      ? r.secondary_flight_sheet_id === s.id
+      : r.flight_sheet_id === s.id;
+    body.appendChild(h('div', { class: 'flex', style: { gap: '10px', alignItems: 'center', marginBottom: '8px' } },
+      h('span', { class: 'dim', style: { fontSize: '12px' } }, '分配槽位：'), slotSel,
+    ));
     const checks = rigs.map((r) => {
-      const cb = h('input', { type: 'checkbox', checked: r.flight_sheet_id === s.id, style: { width: '17px', height: '17px', accentColor: 'var(--accent)' } });
+      const cb = h('input', { type: 'checkbox', checked: isChecked(r), style: { width: '17px', height: '17px', accentColor: 'var(--accent)' } });
       return { rig: r, cb, el: h('label', { class: 'flex', style: { padding: '6px 0', cursor: 'pointer', gap: '10px' } }, cb, h('span', { style: { flex: '1' } }, r.name), coinTag(r.coin), r.online ? h('span', { class: 'badge badge-ok' }, '在线') : h('span', { class: 'badge badge-muted' }, '离线')) };
     });
     if (!rigs.length) body.appendChild(h('div', { class: 'dim' }, '暂无矿机，请先添加矿机。'));
@@ -333,9 +346,11 @@ export function FlightSheetsPage(root, props = {}) {
           class: 'btn btn-primary',
           onclick: async () => {
             const ids = checks.filter((c) => c.cb.checked).map((c) => c.rig.id);
+            const secondary = slotSel.value === 'secondary';
+            const key = secondary ? 'secondaryFlightSheetId' : 'flightSheetId';
             try {
-              await api.bulk(ids.length ? ids : rigs.map((r) => r.id), 'patch', { flightSheetId: s.id });
-              toast(`已分配给 ${ids.length || rigs.length} 台矿机`, 'ok');
+              await api.bulk(ids.length ? ids : rigs.map((r) => r.id), 'patch', { [key]: s.id });
+              toast(`已将「${s.name}」分配到${secondary ? '副' : '主'}飞行表的 ${ids.length || rigs.length} 台矿机`, 'ok');
               modal.close();
               const { rigs: fresh } = await api.rigs();
               store.setRigs(fresh);

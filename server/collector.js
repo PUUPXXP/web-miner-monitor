@@ -130,6 +130,7 @@ export class Collector {
 
   configFor(rig) {
     const sheet = rig.flight_sheet_id ? this.db.getFlightSheet(rig.flight_sheet_id) : null;
+    const secondarySheet = rig.secondary_flight_sheet_id ? this.db.getFlightSheet(rig.secondary_flight_sheet_id) : null;
     return {
       rigId: rig.id,
       name: rig.name,
@@ -137,6 +138,7 @@ export class Collector {
       enabled: !!rig.enabled,
       maintenance: !!rig.maintenance,
       flightSheet: sheet ? { id: sheet.id, name: sheet.name, coin: sheet.coin, config: safeJson(sheet.config) } : null,
+      secondaryFlightSheet: secondarySheet ? { id: secondarySheet.id, name: secondarySheet.name, coin: secondarySheet.coin, config: safeJson(secondarySheet.config) } : null,
       heartbeatSec: num(this.db.setting('heartbeatSec')) ?? 5,
     };
   }
@@ -246,6 +248,15 @@ export class Collector {
       if (dA >= 0) accepted += dA;
       if (dR >= 0) rejected += dR;
     }
+    // 副矿工份额独立累计（两套矿池账号，不能混到主矿工的份额里）
+    let secondaryAccepted = rig.secondary_accepted || 0;
+    let secondaryRejected = rig.secondary_rejected || 0;
+    if (prev && data.secondaryMiner?.accepted != null) {
+      const dA = data.secondaryMiner.accepted - (prev.secondaryMiner?.accepted ?? 0);
+      const dR = (data.secondaryMiner.rejected ?? 0) - (prev.secondaryMiner?.rejected ?? 0);
+      if (dA >= 0) secondaryAccepted += dA;
+      if (dR >= 0) secondaryRejected += dR;
+    }
 
     const live = {
       ...data,
@@ -258,6 +269,10 @@ export class Collector {
       fanMax,
       accepted,
       rejected,
+      secondaryAccepted,
+      secondaryRejected,
+      secondaryMiner: data.secondaryMiner || null,
+      secondaryLogs: data.secondaryLogs || [],
       hashrateHistory: [...(prev?.hashrateHistory || []), { t: ts, h: totalHash ?? 0 }].slice(-240),
     };
     this.live.set(rigId, live);
@@ -286,6 +301,14 @@ export class Collector {
       miner_versions: data.miner?.minerVersions ? JSON.stringify(data.miner.minerVersions) : rig.miner_versions,
       update_state: data.availableUpdates ? JSON.stringify(data.availableUpdates) : rig.update_state,
       os_image_version: data.agent?.osImage || rig.os_image_version,
+      // 副矿工（双挖）：未配置且未上报时保持 null/0，兼容单挖矿机
+      secondary_coin: data.secondaryMiner?.coin || rig.secondary_coin || null,
+      secondary_hashrate: data.secondaryMiner?.hashrate ?? null,
+      secondary_miner_name: data.secondaryMiner?.name || data.secondaryMiner?.minerId || rig.secondary_miner_name || null,
+      secondary_miner_state: data.secondaryMiner?.state || (rig.secondary_flight_sheet_id ? 'unknown' : null),
+      secondary_pool_url: data.secondaryMiner?.pool || rig.secondary_pool_url || null,
+      secondary_accepted: secondaryAccepted,
+      secondary_rejected: secondaryRejected,
     });
 
     if (data.agent?.version) this._settleAgentUpdates(rigId, data.agent.version);
@@ -308,7 +331,11 @@ export class Collector {
     if (!rig) return;
     this.agents.delete(rigId);
     if (rig.online) {
-      this.db.updateRig(rigId, { online: 0, miner_state: 'unknown' });
+      this.db.updateRig(rigId, {
+        online: 0,
+        miner_state: 'unknown',
+        ...(rig.secondary_flight_sheet_id ? { secondary_miner_state: 'unknown' } : {}),
+      });
       this.db.addEvent({ level: 'warn', category: 'rig', rigId, rigName: rig.name, message: `矿机离线（${reason}）` });
     }
     const l = this.live.get(rigId);
@@ -357,6 +384,8 @@ export class Collector {
         gpus: live.gpus,
         system: live.system,
         miner: live.miner,
+        secondaryMiner: live.secondaryMiner || null,
+        secondaryLogs: live.secondaryLogs || [],
         watchdog: live.watchdog,
         logs: live.logs,
         hashrateHistory: live.hashrateHistory,
@@ -451,36 +480,10 @@ function sanitizeStats(msg) {
       pstate: num(g.pstate),
       error: g.error ? String(g.error).slice(0, 160) : null,
     })),
-    miner: {
-      minerId: String(msg.miner?.minerId || '').slice(0, 40),
-      name: String(msg.miner?.name || '').slice(0, 60),
-      state: MINER_STATES.has(msg.miner?.state) ? msg.miner.state : 'unknown',
-      algo: String(msg.miner?.algo || '').slice(0, 40),
-      pool: String(msg.miner?.pool || '').slice(0, 160),
-      walletHint: String(msg.miner?.walletHint || '').slice(0, 32),
-      hashrate: num(msg.miner?.hashrate),
-      hashrate10s: num(msg.miner?.hashrate10s),
-      hashrate1m: num(msg.miner?.hashrate1m),
-      hashrate15m: num(msg.miner?.hashrate15m),
-      accepted: num(msg.miner?.accepted),
-      rejected: num(msg.miner?.rejected),
-      invalid: num(msg.miner?.invalid),
-      uptimeSec: num(msg.miner?.uptimeSec),
-      pid: num(msg.miner?.pid),
-      lastError: msg.miner?.lastError ? String(msg.miner.lastError).slice(0, 500) : null,
-      version: msg.miner?.version ? String(msg.miner.version).slice(0, 40) : null,
-      minerVersions: isPlainObject(msg.miner?.minerVersions) ? msg.miner.minerVersions : null,
-      gpus: Array.isArray(msg.miner?.gpus) ? msg.miner.gpus.slice(0, MAX_GPUS).map((v) => num(v)) : null,
-      perGpuDetail: Array.isArray(msg.miner?.perGpuDetail)
-        ? msg.miner.perGpuDetail.slice(0, MAX_GPUS).map((d) => ({
-          index: Number.isInteger(d.index) ? d.index : null,
-          hashrate: num(d.hashrate),
-          temp: num(d.temp),
-          fan: num(d.fan),
-          power: num(d.power),
-        }))
-        : null,
-    },
+    miner: sanitizeMiner(msg.miner),
+    // 副矿工（双挖）：单挖矿机上报中不存在该字段，保持 null
+    secondaryMiner: msg.secondaryMiner ? sanitizeMiner(msg.secondaryMiner) : null,
+    secondaryLogs: Array.isArray(msg.secondaryLogs) ? msg.secondaryLogs.slice(-40).map((l) => String(l).slice(0, 300)) : [],
     watchdog: {
       restarts: num(msg.watchdog?.restarts) ?? 0,
       lastRestartAt: num(msg.watchdog?.lastRestartAt),
@@ -488,6 +491,41 @@ function sanitizeStats(msg) {
       state: String(msg.watchdog?.state || 'idle').slice(0, 20),
     },
     logs: Array.isArray(msg.logs) ? msg.logs.slice(-40).map((l) => String(l).slice(0, 300)) : [],
+  };
+}
+
+/** 主/副矿工共用的遥测清洗结构（含 coin） */
+function sanitizeMiner(m) {
+  return {
+    minerId: String(m?.minerId || '').slice(0, 40),
+    name: String(m?.name || '').slice(0, 60),
+    state: MINER_STATES.has(m?.state) ? m.state : 'unknown',
+    coin: m?.coin ? String(m.coin).slice(0, 20) : null,
+    algo: String(m?.algo || '').slice(0, 40),
+    pool: String(m?.pool || '').slice(0, 160),
+    walletHint: String(m?.walletHint || '').slice(0, 32),
+    hashrate: num(m?.hashrate),
+    hashrate10s: num(m?.hashrate10s),
+    hashrate1m: num(m?.hashrate1m),
+    hashrate15m: num(m?.hashrate15m),
+    accepted: num(m?.accepted),
+    rejected: num(m?.rejected),
+    invalid: num(m?.invalid),
+    uptimeSec: num(m?.uptimeSec),
+    pid: num(m?.pid),
+    lastError: m?.lastError ? String(m.lastError).slice(0, 500) : null,
+    version: m?.version ? String(m.version).slice(0, 40) : null,
+    minerVersions: isPlainObject(m?.minerVersions) ? m.minerVersions : null,
+    gpus: Array.isArray(m?.gpus) ? m.gpus.slice(0, MAX_GPUS).map((v) => num(v)) : null,
+    perGpuDetail: Array.isArray(m?.perGpuDetail)
+      ? m.perGpuDetail.slice(0, MAX_GPUS).map((d) => ({
+        index: Number.isInteger(d.index) ? d.index : null,
+        hashrate: num(d.hashrate),
+        temp: num(d.temp),
+        fan: num(d.fan),
+        power: num(d.power),
+      }))
+      : null,
   };
 }
 
