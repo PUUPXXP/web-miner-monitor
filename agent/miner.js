@@ -348,7 +348,11 @@ export class MinerRunner {
     this.logFile = this.logPath();
     try { fs.writeFileSync(this.logFile, ''); } catch { /* ignore */ }
     const out = fs.openSync(this.logFile, 'a');
-    const args = profile.args || [];
+    const args = [...(profile.args || [])];
+    // Windows 下 XMRig 重定向 stdout 默认全缓冲，传 --log-file 确保连接/报错日志实时落盘
+    if (profile.miner === 'xmrig' && !args.some((a) => String(a).startsWith('--log-file'))) {
+      args.push('--log-file', this.logFile);
+    }
     this.log?.info?.(`启动矿工: ${profile.exe} ${args.map(maskSecret).join(' ')}`);
     try {
       this.proc = spawn(profile.exe, args, {

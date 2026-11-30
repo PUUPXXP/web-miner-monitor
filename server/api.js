@@ -1193,6 +1193,9 @@ function validateFlightSheet(body, cfg, registry) {
   if (!cfg.miner || !MINERS[cfg.miner]) return '请选择矿工';
   if (!cfg.poolUrl || !/^[^\s]+:\d{1,5}$/.test(String(cfg.poolUrl))) return '矿池地址格式应为 host:port';
   if (!cfg.poolUser || String(cfg.poolUser).trim().length < 10) return '请填写有效钱包地址';
+  if (/YOUR_MONERO_WALLET|YOUR_PEARL_WALLET|REPLACE_ME/i.test(String(cfg.poolUser))) {
+    return '钱包地址包含默认示例占位符，请清空后填入真实钱包地址';
+  }
   if (cfg.apiPort && (num(cfg.apiPort) < 1 || num(cfg.apiPort) > 65535)) return 'API 端口无效';
   return null;
 }

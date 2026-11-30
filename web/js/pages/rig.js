@@ -190,12 +190,15 @@ export function RigPage(root, { params }) {
     ));
 
     wrap.append(left, right);
-    // 日志：主/副矿工各一块，便于双挖排障
+    // 日志：主/副矿工各一块，便于双挖排障（配置了副飞行表时始终展示副矿工日志窗口）
     if (live.logs?.length) {
       wrap.appendChild(logCard('主矿工日志（最近 40 行）', live.logs));
     }
-    if (live.secondaryLogs?.length) {
-      wrap.appendChild(logCard('副矿工日志（最近 40 行）', live.secondaryLogs));
+    if (rig.secondary_flight_sheet_id && rig.secondary_coin) {
+      wrap.appendChild(logCard(
+        `副矿工日志 · ${rig.secondary_coin}（最近 40 行）`,
+        live.secondaryLogs?.length ? live.secondaryLogs : ['（暂无副矿工日志输出，请等待矿工启动或点击上方「重启副矿工」）'],
+      ));
     }
     return wrap;
   }

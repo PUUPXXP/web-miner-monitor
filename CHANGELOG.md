@@ -2,6 +2,17 @@
 
 本文件记录 `web-miner-monitor`（矿机监控中心与采集端）的所有版本变更。
 
+## v1.4.1 (2026-12-01)
+
+### 修复
+- **副矿工日志窗口常驻与 XMRig 实时落盘**（`web/js/pages/rig.js`、`agent/miner.js`）：
+  - 矿机详情页只要配置了副飞行表，就始终展示「副矿工日志」窗口（日志为空时显示明确提示，不再隐藏整个窗口）。
+  - 启动 `xmrig` 时自动补充 `--log-file <logFile>`，解决 Windows 下 stdout 缓冲导致 `miner-secondary.log` 长时间为空的问题。
+- **示例钱包占位符保存拦截**（`server/api.js`）：
+  - 保存飞行表时自动校验并拦截包含 `YOUR_MONERO_WALLET` / `YOUR_PEARL_WALLET` / `REPLACE_ME` 的占位符钱包，避免误与真实地址拼接导致矿池拒登。
+
+---
+
 ## v1.4.0 (2026-12-01)
 
 ### 新增
