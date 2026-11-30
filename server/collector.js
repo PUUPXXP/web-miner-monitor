@@ -174,9 +174,12 @@ export class Collector {
         if (job.rig_id !== rigId || job.kind !== 'agent') continue;
         if (job.status !== 'running' && job.status !== 'pending') continue;
         const target = String(job.to_version || '');
+        const targetVer = target.replace(/^builtin-/, '');
         const current = String(version || '');
-        const builtin = target.startsWith('builtin-');
-        const matched = builtin || !target || cmpVersion(current, target) >= 0;
+        // 旧版本退出前的最后一次心跳版本号仍小于目标版本，跳过不提前结单
+        if (targetVer && current && cmpVersion(current, targetVer) < 0) continue;
+        const matched = !targetVer || (current && cmpVersion(current, targetVer) >= 0);
+        if (!matched) continue;
         this.db.updateJob(job.id, {
           status: matched ? 'ok' : 'error',
           progress: matched ? 100 : job.progress || 0,
