@@ -171,9 +171,10 @@ EOF
   visudo -cf "$SUDO_FILE" >/dev/null 2>&1 || { echo "    sudoers 校验失败，已回滚"; rm -f "$SUDO_FILE"; }
 
   systemctl daemon-reload
-  systemctl enable --now mineros-autobuild.timer >/dev/null 2>&1
-  echo "    已启用：每 10 分钟检查源码变化，自动重建"
-  echo "    手动构建：systemctl start mineros-build"
+  # 默认改为手动按需构建，禁用定时自动构建以节省服务器算力
+  systemctl disable --now mineros-autobuild.timer >/dev/null 2>&1 || true
+  echo "    已就绪（手动触发模式，已关闭定时自动构建以节省服务器算力）"
+  echo "    手动构建：在控制台「系统镜像」点「立即构建」或运行 systemctl start mineros-build"
 fi
 
 # ---------- 7. 健康检查 ----------

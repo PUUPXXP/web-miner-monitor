@@ -108,12 +108,29 @@ export function buildAgentZip(projectRoot) {
   return makeZip(files);
 }
 
-/** 生成 Windows 一键安装脚本（PowerShell） */
-export function installScript({ baseUrl, token, rigId, name }) {
-  const safeBase = baseUrl.replace(/\/+$/, '');
+/** 生成 Windows 一键安装脚本（PowerShell）；token 为空时走自动注册模式 */
+export function installScript({ baseUrl, token = '', rigId = '', name = '' }) {
+  const safeBase = String(baseUrl || '').replace(/\/+$/, '');
+  const autoReg = !token;
+  const displayName = name || (autoReg ? '自动注册（按本机主机名）' : rigId);
+  const regBlock = autoReg ? `
+Write-Host "[1.5/4] 自动注册矿机到控制台 ..." -ForegroundColor Cyan
+$guid = (Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography' -Name MachineGuid -ErrorAction SilentlyContinue).MachineGuid
+if (-not $guid) { $guid = [guid]::NewGuid().ToString() }
+$sha = [System.Security.Cryptography.SHA256]::Create()
+$hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$env:COMPUTERNAME|$guid"))
+$fp = 'mm-' + (-join ($hashBytes | ForEach-Object { $_.ToString('x2') })).Substring(0, 24)
+$regBody = @{ fingerprint = $fp; hostname = $env:COMPUTERNAME; platform = 'win32' } | ConvertTo-Json -Compress
+$regRes = Invoke-RestMethod -Method Post -Uri "$Server/api/agent/register" -ContentType 'application/json' -Body $regBody -UseBasicParsing
+$RigId = $regRes.rigId
+$Token = $regRes.token
+$RigName = $regRes.name
+Write-Host "    已注册：$RigName ($RigId)" -ForegroundColor Green
+` : `$RigName = '${(name || '').replace(/'/g, "''")}'`;
+
   return `# ============================================================
 #  矿机监控采集端 一键安装（Windows / PowerShell 管理员）
-#  矿机: ${name || rigId}
+#  矿机: ${displayName}
 # ============================================================
 $ErrorActionPreference = 'Stop'
 $Server  = '${safeBase}'
@@ -134,7 +151,7 @@ if (-not $NodeExe) {
   if (-not $NodeExe -and (Test-Path 'C:\\Program Files\\nodejs\\node.exe')) { $NodeExe = 'C:\\Program Files\\nodejs\\node.exe' }
   if (-not $NodeExe) { throw 'Node.js 安装失败，请手动安装后重试：https://nodejs.org/' }
 }
-
+${regBlock}
 Write-Host "[2/4] 下载采集端到 $Install ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $Install | Out-Null
 $zip = Join-Path $env:TEMP 'miner-agent.zip'
@@ -149,7 +166,7 @@ $cfg = [ordered]@{
   serverUrl   = $Server
   token       = $Token
   rigId       = $RigId
-  name        = '${(name || '').replace(/'/g, "''")}'
+  name        = $RigName
   workDir     = $Install
   minerPath   = (Join-Path $Install 'miners')
   intervalSec = 5

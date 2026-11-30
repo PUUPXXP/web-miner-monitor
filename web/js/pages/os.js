@@ -27,6 +27,7 @@ export function OsPage(root) {
       h('a', { class: 'btn btn-sm btn-primary', href: '#/updates' }, '⬆ 在线升级'),
     ]));
     el.appendChild(imageCard());
+    el.appendChild(windowsAgentCard());
     el.appendChild(buildCard());
     el.appendChild(upgradeCard());
     el.appendChild(provisionCard());
@@ -71,6 +72,82 @@ export function OsPage(root) {
 
   function chip(text) {
     return h('span', { class: 'badge badge-muted', style: { fontSize: '11.5px' } }, text);
+  }
+
+  /** Windows 采集端一键安装脚本（位于 MinerOS 镜像下载卡片正下方） */
+  function windowsAgentCard() {
+    const d = data;
+    const rigs = d.rigs || [];
+    const base = d.defaultServerUrl || location.origin;
+    let selectedId = '';
+    const scriptUrl = () => (selectedId ? `/api/rigs/${selectedId}/install` : '/api/agent/install.ps1');
+
+    const dlLink = h('a', { class: 'btn btn-primary', href: scriptUrl(), download: '' }, '⬇ 下载 install.ps1');
+    const sel = h('select', {
+      class: 'select',
+      style: { width: 'auto', minWidth: '210px' },
+      onchange: (e) => {
+        selectedId = e.target.value;
+        dlLink.href = scriptUrl();
+      },
+    },
+      h('option', { value: '' }, '通用脚本（自动注册新矿机）'),
+      ...rigs.map((r) => h('option', { value: r.id }, `专用脚本 · ${r.name}`)),
+    );
+
+    async function openScript() {
+      try {
+        const res = await fetch(scriptUrl(), { credentials: 'same-origin' });
+        if (!res.ok) throw new Error(`获取脚本失败 (${res.status})`);
+        const text = await res.text();
+        const rig = rigs.find((r) => r.id === selectedId);
+        const modal = openModal({
+          title: rig ? `Windows 安装脚本 · ${rig.name}` : 'Windows 通用安装脚本（自动注册）',
+          wide: true,
+          body: h('div', {},
+            h('p', { class: 'muted', style: { marginTop: 0, fontSize: '13px' } },
+              '在 Windows 矿机以管理员身份打开 PowerShell，下载后运行 ', h('code', {}, 'powershell -ExecutionPolicy Bypass -File install-windows-agent.ps1'), '，或直接复制下方内容保存为 .ps1 执行：'),
+            h('div', { class: 'logview', style: { maxHeight: '320px' } }, text),
+          ),
+          footer: h('div', { class: 'btn-row' },
+            h('button', { class: 'btn', onclick: () => { navigator.clipboard?.writeText(text); toast('已复制安装脚本', 'ok'); } }, '复制脚本'),
+            h('a', { class: 'btn btn-primary', href: scriptUrl(), download: '' }, '⬇ 下载 .ps1'),
+            h('button', { class: 'btn', onclick: () => modal.close() }, '关闭'),
+          ),
+        });
+      } catch (e) { toast(e.message, 'err'); }
+    }
+
+    return h('div', { class: 'card mb-20' },
+      h('div', { class: 'flex-between', style: { flexWrap: 'wrap', gap: '12px' } },
+        h('div', { style: { display: 'flex', gap: '14px', alignItems: 'center' } },
+          h('div', { style: { fontSize: '32px' } }, '🪟'),
+          h('div', {},
+            h('div', { style: { fontSize: '17px', fontWeight: '700' } },
+              'Windows 采集端安装脚本',
+              h('span', { class: 'badge badge-accent', style: { marginLeft: '8px' } }, 'Windows 10 / 11'),
+            ),
+            h('div', { class: 'dim', style: { fontSize: '12.5px' } },
+              `采集端 v${d.agentVersion || '-'} · 一键自动安装 Node.js、下载采集端、注册 SYSTEM 开机自启计划任务`),
+            h('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' } },
+              `服务器地址：${base}（通用脚本无需先建矿机，运行后自动出现在「待分组」）`),
+          ),
+        ),
+        h('div', { class: 'btn-row', style: { flexWrap: 'wrap' } },
+          sel,
+          dlLink,
+          h('button', { class: 'btn', onclick: openScript }, '查看 / 复制'),
+          h('a', { class: 'btn', href: '/api/agent/bundle', download: '' }, '⬇ 采集端 ZIP'),
+        ),
+      ),
+      h('div', { class: 'mt-14 flex', style: { gap: '18px', flexWrap: 'wrap', fontSize: '12.5px', color: 'var(--text-2)' } },
+        chip('自动安装 Node.js 22'),
+        chip('支持零矿机自动注册'),
+        chip('无 BOM UTF-8 配置'),
+        chip('SYSTEM 开机自启'),
+        chip('支持在线热升级'),
+      ),
+    );
   }
 
   /** 服务器自动构建：进度、手动触发、日志 */
@@ -119,15 +196,15 @@ export function OsPage(root) {
 
     card.append(
       h('div', { class: 'card-title' },
-        h('span', {}, '镜像自动构建'),
+        h('span', {}, '镜像构建（手动）'),
         h('div', { class: 'spacer' }),
         stateBadge,
         h('span', { class: 'dim', style: { fontSize: '11.5px', marginLeft: '10px' } }, 'yl2025.cn 服务器'),
       ),
       h('div', { class: 'muted', style: { fontSize: '12.5px', marginBottom: '10px' } },
         supported
-          ? '代码一更新，服务器就会在 10 分钟内自动重建 ISO；也可以点「立即构建」手动触发。构建产物直接出现在上面的下载按钮里。'
-          : '当前服务器未启用自动构建（缺少 /var/lib/mineros-build）。在服务器上执行 deploy/install.sh --with-iso-build 即可开启。'),
+          ? '已关闭定时自动构建以节省服务器算力；需要更新 ISO 时点下方「立即构建」手动触发，构建产物会直接出现在上面的下载按钮里。'
+          : '当前服务器未启用镜像构建（缺少 /var/lib/mineros-build）。在服务器上执行 deploy/install.sh --with-iso-build 即可开启。'),
     );
 
     if (busy || failed) {
@@ -140,7 +217,7 @@ export function OsPage(root) {
     const stats = h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '12px', marginBottom: '12px' } },
       miniStat('当前镜像', img?.available ? `${fmtNum(img.size / 1024 / 1024, 0)} MB` : '无', img?.builtAt ? `构建于 ${fmtAgo(img.builtAt)}` : '—'),
       miniStat('采集端版本', `v${img?.agentVersion || data?.agentVersion || '-'}`, '随镜像内置'),
-      miniStat('构建方式', supported ? '自动' : '手动', supported ? '每 10 分钟检查源码' : '需启用'),
+      miniStat('构建方式', supported ? '手动触发' : '未启用', supported ? '按需点击「立即构建」' : '需启用'),
     );
     card.appendChild(stats);
 

@@ -217,13 +217,27 @@ export function createApi(ctx) {
     sendJson(res, 200, { token });
   });
 
+  const publicBase = (req) => {
+    if (req.query?.base) return String(req.query.base).replace(/\/+$/, '');
+    if (S().publicUrl) return String(S().publicUrl).replace(/\/+$/, '');
+    const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (process.env.MM_HTTPS === 'true' ? 'https' : 'http');
+    return `${proto}://${req.headers.host}`;
+  };
+
   router.get('/api/rigs/:id/install', async (req, res) => {
     const rig = db.rigById(req.params.id);
     if (!rig) return sendError(res, 404, '矿机不存在');
-    const base = req.query.base || S().publicUrl || `http://${req.headers.host}`;
+    const base = publicBase(req);
     const fname = `install-${safeFilename(rig.name)}.ps1`;
     sendText(res, 200, installScript({ baseUrl: base, token: rig.token, rigId: rig.id, name: rig.name }),
       'text/plain; charset=utf-8', { 'content-disposition': contentDisposition(fname) });
+  });
+
+  /** 通用 Windows 安装脚本（无需先建矿机，首次运行自动注册） */
+  router.get('/api/agent/install.ps1', async (req, res) => {
+    const base = publicBase(req);
+    sendText(res, 200, installScript({ baseUrl: base }),
+      'text/plain; charset=utf-8', { 'content-disposition': contentDisposition('install-windows-agent.ps1') });
   });
 
   // 批量操作
@@ -658,7 +672,7 @@ export function createApi(ctx) {
         osImageVersion: r.os_image_version || null,
         agentVersion: r.agent_version || null, online: !!r.online,
       })),
-      defaultServerUrl: S().publicUrl || `http://${req.headers.host}`,
+      defaultServerUrl: publicBase(req),
     });
   });
 
