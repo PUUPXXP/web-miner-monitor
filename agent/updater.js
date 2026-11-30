@@ -11,6 +11,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { runCmd } from './proc.js';
+import { MINERS } from '../shared/miners.js';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -115,10 +116,11 @@ export class Updater {
 
   // ───────── 下载与校验 ─────────
   async download(url, dest, { sha256 = null, onProgress = null } = {}) {
+    const isExternal = /^https?:/i.test(url) && (!this.serverUrl || !url.startsWith(this.serverUrl));
     const full = /^https?:/i.test(url) ? url : this.serverUrl + url;
-    const headers = {};
-    if (this.token) headers['x-rig-token'] = this.token;
-    const res = await fetch(full, { headers, signal: AbortSignal.timeout(30 * 60_000) });
+    const headers = { 'user-agent': 'web-miner-monitor-agent' };
+    if (this.token && !isExternal) headers['x-rig-token'] = this.token;
+    const res = await fetch(full, { headers, redirect: 'follow', signal: AbortSignal.timeout(30 * 60_000) });
     if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`);
     const total = Number(res.headers.get('content-length') || 0);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -220,8 +222,8 @@ export class Updater {
     const unpack = path.join(staging, 'unpack');
     await this.extract(archive, unpack);
 
-    // 找到入口可执行文件
-    const entryName = pkg.entry || findExe(unpack, id);
+    // 找到入口可执行文件（若指定的 entry 不在解压根目录，回退递归查找）
+    const entryName = pkg.entry && fs.existsSync(path.join(unpack, pkg.entry)) ? pkg.entry : findExe(unpack, id);
     if (!entryName) throw new Error('升级包中未找到可执行文件（可用 manifest.entry 指定）');
 
     progress(70, '切换版本');
@@ -268,6 +270,61 @@ export class Updater {
     this.log?.info?.(`矿工 ${id} 已升级到 ${version}`);
     progress(100, '完成');
     return { id, version, entry: entryName, path: target, previous: prev };
+  }
+
+  /** 从 GitHub Releases API 查询某矿工的最新版本与下载链接（失败时回退预设直链） */
+  async resolveGithubLatest(minerDef) {
+    const gh = minerDef?.github;
+    const isWin = this.platform === 'win32';
+    const pattern = isWin ? gh?.winAsset : gh?.linuxAsset;
+    if (gh?.repo && pattern) {
+      try {
+        const res = await fetch(`https://api.github.com/repos/${gh.repo}/releases/latest`, {
+          headers: { accept: 'application/vnd.github+json', 'user-agent': 'web-miner-monitor-agent' },
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (res.ok) {
+          const rel = await res.json();
+          const ver = String(rel.tag_name || '').replace(/^v/i, '').trim() || minerDef.version || 'latest';
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          const hit = assets.find((a) =>
+            a?.browser_download_url &&
+            pattern.test(String(a.name || '')) &&
+            !/\.(sha256|sha512|sig|asc|txt)$/i.test(String(a.name || ''))
+          );
+          if (hit) return { version: ver, url: hit.browser_download_url, source: 'github-latest' };
+        } else {
+          this.log?.warn?.(`GitHub Releases 查询 ${gh.repo} 返回 HTTP ${res.status}，尝试预设回退链接`);
+        }
+      } catch (e) {
+        this.log?.warn?.(`GitHub Releases 查询 ${gh.repo} 失败: ${e.message}，尝试预设回退链接`);
+      }
+    }
+    if (isWin && minerDef?.download) {
+      return { version: minerDef.version || '1.0.0', url: minerDef.download, source: 'fallback' };
+    }
+    throw new Error(`未找到矿工 ${minerDef?.id || ''} 适用于 ${this.platform} 的 GitHub 下载包`);
+  }
+
+  /** 确保指定矿工已安装：本地缺失时自动从 GitHub 拉取最新版本并落盘 */
+  async ensureMinerFromGithub(id, binName, { force = false, progress = () => {} } = {}) {
+    if (!force) {
+      const existing = this.resolveExe(id, binName);
+      if (existing) return { exe: existing, version: this.currentVersion(id), downloaded: false };
+    }
+    const def = MINERS[id];
+    if (!def || id === 'custom') throw new Error(`矿工 ${id} 不支持自动从 GitHub 下载`);
+    const latest = await this.resolveGithubLatest(def);
+    this.log?.info?.(`正在从 GitHub 下载 ${def.name} v${latest.version}: ${latest.url}`);
+    const installed = await this.installMiner({
+      id,
+      version: latest.version,
+      url: latest.url,
+      entry: binName,
+      notes: `auto-downloaded (${latest.source})`,
+    }, progress);
+    const exe = path.join(installed.path, installed.entry);
+    return { exe, version: installed.version, downloaded: true };
   }
 
   /** 回滚到上一个已安装版本 */

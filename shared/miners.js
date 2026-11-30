@@ -55,6 +55,7 @@ export const MINERS = {
     coins: ['XMR'],
     api: { kind: 'http', port: 3333, path: '/2/summary' },
     version: '6.26.0',
+    github: { repo: 'xmrig/xmrig', winAsset: /windows-x64\.zip$/i, linuxAsset: /linux-static-x64\.tar\.gz$/i },
     download: 'https://github.com/xmrig/xmrig/releases/download/v6.26.0/xmrig-6.26.0-windows-x64.zip',
     buildArgs(p) {
       const args = ['-o', p.poolUrl];
@@ -82,6 +83,7 @@ export const MINERS = {
     coins: ['XMR', 'PRL'],
     api: { kind: 'http', port: 21550, path: '/' },
     version: '3.8.9',
+    github: { repo: 'doktor83/SRBMiner-Multi', winAsset: /win64\.zip$/i, linuxAsset: /linux\.tar\.gz$/i },
     download: 'https://github.com/doktor83/SRBMiner-Multi/releases/download/3.8.9/SRBMiner-Multi-3-8-9-win64.zip',
     buildArgs(p) {
       const args = [];
@@ -106,6 +108,7 @@ export const MINERS = {
     family: 'teamredminer',
     coins: ['XMR'],
     api: { kind: 'http', port: 4028, path: '/' },
+    github: { repo: 'todxx/teamredminer', winAsset: /win\.zip$/i, linuxAsset: /linux\.tgz$/i },
     buildArgs(p) {
       const args = ['-a', p.algo || 'rx/0', '-o', p.poolUrl];
       if (p.poolUser) args.push('-u', p.poolUser);
@@ -129,6 +132,7 @@ export const MINERS = {
     coins: ['PRL'],
     api: { kind: 'http', port: 4068, path: '/summary' },
     version: '2.20.9',
+    github: { repo: 'peakminer/peakminer', winAsset: /windows-x86_64\.zip$/i, linuxAsset: /linux-x86_64\.tar\.gz$/i },
     download: 'https://github.com/peakminer/peakminer/releases/download/v2.20.9/peakminer-2.20.9-windows-x86_64.zip',
     buildArgs(p) {
       // PeakMiner：TLS 由 URL 前缀决定（stratum+ssl://），没有 --tls 参数
@@ -156,6 +160,7 @@ export const MINERS = {
     coins: ['PRL', 'XMR'],
     api: { kind: 'http', port: 4014, path: '/api/snapshot' },
     version: '100.81',
+    github: { repo: 'bzminer/bzminer', winAsset: /windows\.zip$/i, linuxAsset: /linux\.tar\.gz$/i },
     download: 'https://github.com/bzminer/bzminer/releases/download/v100.81/bzminer_v100.81_windows.zip',
     buildArgs(p) {
       const algo = p.algo || (p.coin === 'PRL' ? 'pearl' : 'randomx');
@@ -179,6 +184,7 @@ export const MINERS = {
     coins: ['PRL'],
     api: { kind: 'http', port: 3001, path: '/summary' },
     version: '1.8.6',
+    github: { repo: 'OneZeroMiner/onezerominer', winAsset: /win64.*\.zip$/i, linuxAsset: /linux.*\.tar\.gz$/i },
     download: 'https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.6/onezerominer-win64-1.8.6.zip',
     buildArgs(p) {
       const args = ['-a', p.algo || 'pearl', '-w', p.poolUser || ''];
@@ -198,6 +204,7 @@ export const MINERS = {
     coins: ['PRL'],
     api: { kind: 'http', port: 3333, path: '/' },
     version: '0.52.3',
+    github: { repo: 'andru-kun/wildrig-multi', winAsset: /windows.*\.zip$/i, linuxAsset: /linux.*\.tar\.(gz|xz)$/i },
     download: 'https://github.com/andru-kun/wildrig-multi/releases/download/0.52.3/wildrig-multi-windows-0.52.3.zip',
     buildArgs(p) {
       const args = ['-a', p.algo || 'pearlhash', '-o', p.poolUrl];
@@ -218,6 +225,7 @@ export const MINERS = {
     family: 'gminer',
     coins: ['PRL'],
     api: { kind: 'http', port: 4000, path: '/stat' },
+    github: { repo: 'develsoftware/GMinerRelease', winAsset: /windows64\.zip$/i, linuxAsset: /linux64\.tar\.xz$/i },
     buildArgs(p) {
       const args = ['--algo', p.algo || 'pearl', '--server', p.poolUrl];
       if (p.poolUser) args.push('--user', p.poolUser);
