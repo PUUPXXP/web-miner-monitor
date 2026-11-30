@@ -54,6 +54,8 @@ export function memInfo() {
   };
 }
 
+let prevCpuSample = null;
+
 export function cpuLoadPercent() {
   const cpus = os.cpus();
   let idle = 0;
@@ -62,6 +64,13 @@ export function cpuLoadPercent() {
     const t = c.times;
     idle += t.idle;
     total += t.user + t.nice + t.sys + t.idle + t.irq;
+  }
+  const prev = prevCpuSample;
+  prevCpuSample = { idle, total };
+  if (prev && total > prev.total) {
+    const dIdle = idle - prev.idle;
+    const dTotal = total - prev.total;
+    return dTotal > 0 ? round(((dTotal - dIdle) / dTotal) * 100, 1) : null;
   }
   const used = total - idle;
   return total > 0 ? round((used / total) * 100, 1) : null;

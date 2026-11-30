@@ -10,9 +10,12 @@ import { SERVER_VERSION, AGENT_VERSION } from '../shared/version.js';
 import { OsImage } from './os-image.js';
 import { UpdateCenter } from './updates.js';
 import { readMultipart } from './multipart.js';
+import { SESSION_TTL } from './auth.js';
 
 const VERSION = SERVER_VERSION;
 const SECRET_FIELDS = ['botToken', 'webhookUrl', 'url', 'secret'];
+const REGISTER_WINDOW_MS = 10 * 60_000;
+const REGISTER_MAX_PER_IP = 20;
 
 export function createApi(ctx) {
   const { db, bus, collector, alerts, history, network, auth, log, appRoot, startedAt } = ctx;
@@ -56,8 +59,11 @@ export function createApi(ctx) {
     const next = String(body?.newPassword || '');
     if (next.length < 8) return sendError(res, 400, '新密码至少 8 位');
     db.q.updateUserPassword.run(hashPassword(next), user.id);
-    db.addEvent({ level: 'info', category: 'auth', message: `管理员修改了密码` });
-    sendJson(res, 200, { ok: true });
+    // 吊销该用户所有旧会话并签发新会话，防止已泄漏 Cookie 继续生效
+    db.deleteUserSessions(user.id);
+    const freshToken = db.createSession(user.id, SESSION_TTL, req.headers['user-agent'] || '');
+    db.addEvent({ level: 'info', category: 'auth', message: `管理员修改了密码（已吊销旧会话）` });
+    sendJson(res, 200, { ok: true }, { 'set-cookie': auth.sessionCookie(freshToken) });
   });
 
   // ───────── 概览 ─────────
@@ -87,9 +93,10 @@ export function createApi(ctx) {
     }
     totals.power = round(totals.power, 1);
     const net = network.snapshot();
-    // 收益估算（按当前全网算力与价格，仅作参考）
-    for (const c of Object.values(coins)) {
-      c.earnings = estimateEarnings(c, net);
+    const settings = S();
+    // 收益估算（按当前全网算力与价格，统一按 USD 计价，仅作参考）
+    for (const c of Object.values(byCoin)) {
+      c.earnings = estimateEarnings(c, net, registry, settings);
     }
     sendJson(res, 200, {
       serverTime: now(),
@@ -502,14 +509,23 @@ export function createApi(ctx) {
       'content-type': 'application/gzip',
       'content-length': tgz.length,
       'content-disposition': 'attachment; filename="mineros-agent.tar.gz"',
-      'x-agent-version': VERSION,
+      'x-agent-version': AGENT_VERSION,
     });
     res.end(tgz);
   });
 
+  const registerHits = new Map(); // ip -> timestamps[]
   router.post('/api/agent/register', async (req, res) => {
     const settings = S();
     if (!settings.agentAutoRegister) return sendError(res, 403, '未开启自动注册');
+    const ip = clientIp(req) || 'unknown';
+    const t = now();
+    const recent = (registerHits.get(ip) || []).filter((ts) => t - ts < REGISTER_WINDOW_MS);
+    if (recent.length >= REGISTER_MAX_PER_IP) {
+      return sendError(res, 429, '自动注册过于频繁，请稍后再试');
+    }
+    recent.push(t);
+    registerHits.set(ip, recent);
     const body = await readBody(req);
     const fingerprint = String(body?.fingerprint || '').trim();
     const hostname = String(body?.hostname || '').trim().slice(0, 60) || '新矿机';
@@ -546,16 +562,90 @@ export function createApi(ctx) {
   router.post('/api/restore', async (req, res) => {
     const body = await readBody(req, 8 * 1024 * 1024);
     if (!isPlainObject(body) || !Array.isArray(body.rigs)) return sendError(res, 400, '备份文件格式不正确');
-    let n = 0;
-    for (const r of body.rigs) {
-      if (!r?.name) continue;
-      const exists = db.listRigs().some((x) => x.name.toLowerCase() === String(r.name).toLowerCase());
-      if (exists) continue;
-      const rig = db.createRig({ name: String(r.name).slice(0, 60), group: r.group_name || '默认分组', coin: r.coin || 'XMR', note: r.note || '' });
-      n++;
-    }
-    db.addEvent({ level: 'info', category: 'system', message: `从备份恢复 ${n} 台矿机` });
-    sendJson(res, 200, { ok: true, restored: n });
+    const counts = { rigs: 0, flightSheets: 0, wallets: 0, alertRules: 0, settings: 0 };
+    db.tx(() => {
+      if (isPlainObject(body.settings)) {
+        const merged = mergeSettings(S(), body.settings);
+        for (const [k, v] of Object.entries(merged)) {
+          db.setSetting(k, v);
+          counts.settings++;
+        }
+      }
+      if (Array.isArray(body.flightSheets)) {
+        for (const s of body.flightSheets) {
+          if (!s?.name || !isPlainObject(s.config)) continue;
+          if (s.id && db.getFlightSheet(s.id)) continue;
+          db.saveFlightSheet({
+            id: s.id || null,
+            name: String(s.name).slice(0, 60),
+            coin: String(s.coin || 'XMR'),
+            config: s.config,
+            isDefault: s.is_default ? 1 : 0,
+          });
+          counts.flightSheets++;
+        }
+      }
+      if (Array.isArray(body.wallets)) {
+        const existingWallets = db.listWallets();
+        for (const w of body.wallets) {
+          if (!w?.address || !w?.coin) continue;
+          if (existingWallets.some((x) => (w.id && x.id === w.id) || (x.coin === w.coin && x.address === w.address))) continue;
+          db.saveWallet({
+            id: w.id || null,
+            coin: String(w.coin),
+            name: String(w.name || `${w.coin} 钱包`).slice(0, 40),
+            address: String(w.address).trim(),
+            note: String(w.note || '').slice(0, 200),
+          });
+          counts.wallets++;
+        }
+      }
+      if (Array.isArray(body.alertRules)) {
+        const existingRules = db.listAlertRules();
+        for (const a of body.alertRules) {
+          if (!a?.name || !a?.metric) continue;
+          if (a.id && existingRules.some((x) => x.id === a.id)) continue;
+          db.saveAlertRule({
+            id: a.id || null,
+            name: String(a.name).slice(0, 60),
+            metric: String(a.metric),
+            target: String(a.target || 'fleet').slice(0, 80),
+            comparator: ['>', '>=', '<', '<=', '=='].includes(a.comparator) ? a.comparator : '>',
+            threshold: num(a.threshold) ?? 0,
+            durationSec: Math.max(0, Math.round(num(a.duration_sec ?? a.durationSec) ?? 0)),
+            enabled: a.enabled === 0 || a.enabled === false ? 0 : 1,
+            channels: Array.isArray(a.channels) ? a.channels : (safeJson(a.channels) || ['inapp']),
+          });
+          counts.alertRules++;
+        }
+      }
+      for (const r of body.rigs) {
+        if (!r?.name) continue;
+        const exists = db.listRigs().some((x) =>
+          x.name.toLowerCase() === String(r.name).toLowerCase() ||
+          (r.id && x.id === r.id) ||
+          (r.token && x.token === r.token)
+        );
+        if (exists) continue;
+        const fp = r.fingerprint && !db.rigByFingerprint(r.fingerprint) ? r.fingerprint : null;
+        const fsId = r.flight_sheet_id && db.getFlightSheet(r.flight_sheet_id) ? r.flight_sheet_id : null;
+        db.createRig({
+          id: r.id || null,
+          token: r.token || null,
+          name: String(r.name).slice(0, 60),
+          group: r.group_name || '默认分组',
+          coin: r.coin || 'XMR',
+          flightSheetId: fsId,
+          note: r.note || '',
+          enabled: r.enabled === 0 || r.enabled === false ? 0 : 1,
+          maintenance: r.maintenance ? 1 : 0,
+          fingerprint: fp,
+        });
+        counts.rigs++;
+      }
+    });
+    db.addEvent({ level: 'info', category: 'system', message: `从备份恢复 ${counts.rigs} 台矿机、${counts.flightSheets} 个飞行表、${counts.wallets} 个钱包、${counts.alertRules} 条告警规则` });
+    sendJson(res, 200, { ok: true, restored: counts.rigs, counts });
   });
 
   // ───────── MinerOS 系统镜像 ─────────
@@ -774,11 +864,12 @@ export function createApi(ctx) {
         minAgent: fields.minAgent || null,
         file: file.path, originalName: fields.archive || fields.filename || file.filename || file.name,
       });
-      fs.unlinkSync(file.path);
       db.addEvent({ level: 'info', category: 'system', message: `上传升级包 ${saved.kind}/${saved.id}@${saved.version}（${saved.platform}）` });
       sendJson(res, 201, { package: saved });
     } catch (e) {
       sendError(res, 400, e.message);
+    } finally {
+      try { fs.unlinkSync(file.path); } catch { /* ignore */ }
     }
   });
 
@@ -814,7 +905,7 @@ export function createApi(ctx) {
 
       // 采集端升级的特殊情况：没有上传发布包时，直接用服务器内置的 agent bundle
       if (!pkg && kind === 'agent') {
-        const bundleVersion = `builtin-${VERSION}`;
+        const bundleVersion = `builtin-${AGENT_VERSION}`;
         pkg = {
           kind: 'agent',
           id: 'agent',
@@ -1012,7 +1103,7 @@ function validateFlightSheet(body, cfg, registry) {
  * 收益估算：算力占比 × 每日出块 × 区块奖励 − 电费
  * 仅用于"参考值"，实际受难度波动/矿池手续费影响。
  */
-function estimateEarnings(c, net) {
+function estimateEarnings(c, net, registry = COINS, settings = {}) {
   const hashrate = num(c.hashrate) || 0;
   const price = num(net.price?.[c.coin]?.usd);
   const netHash = num(net.net?.[c.coin]?.hashrate);
@@ -1021,7 +1112,7 @@ function estimateEarnings(c, net) {
   let coinPerDay = null;
   if (c.coin === 'PRL') {
     const height = num(net.net?.PRL?.height) || 0;
-    const { blockTimeSec } = coins().PRL?.emission || { blockTimeSec: 194 };
+    const { blockTimeSec } = registry?.PRL?.emission || COINS.PRL?.emission || { blockTimeSec: 194 };
     const blocksPerDay = 86400 / blockTimeSec;
     coinPerDay = share * blocksPerDay * pearlSubsidy(height);
   } else if (c.coin === 'XMR') {
@@ -1030,14 +1121,16 @@ function estimateEarnings(c, net) {
     coinPerDay = share * blocksPerDay * reward;
   }
   if (!coinPerDay) return null;
-  const revenue = coinPerDay * price;
-  const electricity = (num(c.power) || 0) / 1000 * 24 * 0.7; // 默认 0.7 元/度，可在前端覆盖
+  const revenue = coinPerDay * price; // USD
+  const usdPerKwh = num(settings.electricityUsdPerKwh) ?? 0.10; // 默认 $0.10/kWh（与收益同为 USD）
+  const electricity = (num(c.power) || 0) / 1000 * 24 * usdPerKwh;
   return {
     coinPerDay: round(coinPerDay, 6),
     coinPerMonth: round(coinPerDay * 30, 4),
     revenueDay: round(revenue, 2),
     electricityDay: round(electricity, 2),
     profitDay: round(revenue - electricity, 2),
+    currency: 'USD',
     price,
     netHashrate: netHash,
   };

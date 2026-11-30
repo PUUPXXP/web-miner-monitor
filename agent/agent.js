@@ -40,21 +40,24 @@ const configPath = path.resolve(
 );
 let config = {};
 if (fs.existsSync(configPath)) {
-  try { config = JSON.parse(fs.readFileSync(configPath, 'utf8')); } catch (e) {
+  try {
+    config = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch (e) {
     console.error(`配置文件解析失败: ${e.message}`);
     process.exit(1);
   }
 }
+const defaultWinWorkDir = fs.existsSync(configPath) ? path.dirname(configPath) : ROOT;
 config = {
   serverUrl: process.env.MM_SERVER || config.serverUrl || 'http://127.0.0.1:8787',
   token: process.env.MM_TOKEN || config.token || '',
   rigId: process.env.MM_RIG_ID || config.rigId || '',
   name: process.env.MM_RIG_NAME || config.name || os.hostname(),
-  workDir: process.env.MM_WORK_DIR || config.workDir || (IS_LINUX ? '/var/lib/mineros' : path.join(HERE)),
+  workDir: process.env.MM_WORK_DIR || config.workDir || (IS_LINUX ? '/var/lib/mineros' : defaultWinWorkDir),
   intervalSec: num(process.env.MM_INTERVAL || config.intervalSec) || 5,
   allowUpdate: config.allowUpdate === true,
   allowReboot: config.allowReboot !== false,
-  allowRun: config.allowRun !== false,
+  allowRun: config.allowRun === true,
   minerPath: config.minerPath || (IS_LINUX ? '/opt/mineros/miners' : ''),
   ...config,
 };
@@ -80,7 +83,7 @@ const logger = {
 // ───────── 身份（机器指纹 / 本地状态）─────────
 const stateFile = path.join(config.workDir, 'agent-state.json');
 let state = {};
-try { if (fs.existsSync(stateFile)) state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch { state = {}; }
+try { if (fs.existsSync(stateFile)) state = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, '')); } catch { state = {}; }
 function saveState() {
   try { fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8'); } catch { /* ignore */ }
 }
@@ -127,6 +130,7 @@ async function register() {
   state.token = info.token;
   state.rigId = info.rigId;
   state.registeredName = info.name;
+  if (typeof updater !== 'undefined' && updater) updater.token = state.token;
   saveState();
   logger.info(`自动注册成功：${info.name} (${info.rigId})`);
   return info;
@@ -138,6 +142,7 @@ const ctx = {
   profile: null,         // 解析后的矿工启动参数
   profileHash: null,
   gpuVendor: 'none',
+  gpuCount: 0,
   gpuError: null,
   seq: 0,
   lastHeartbeatAt: 0,
@@ -182,6 +187,7 @@ async function readGpus() {
   try {
     const r = await probeGpus();
     ctx.gpuVendor = r.vendor;
+    ctx.gpuCount = Array.isArray(r.gpus) ? r.gpus.length : 0;
     ctx.gpuError = r.note || (r.vendor === 'none' ? '未检测到 GPU 监控接口（Linux 需安装 nvidia-smi / amdgpu）' : null);
     return r;
   } catch (e) {
@@ -294,7 +300,8 @@ async function applyOverclock(profile) {
     logger.warn('AMD 显卡不支持通过 nvidia-smi 设置超频，已跳过');
     return;
   }
-  const count = ctx.fakeGpu?.length || 1;
+  if (!ctx.fakeGpu && !ctx.gpuCount) await readGpus();
+  const count = ctx.fakeGpu?.length || ctx.gpuCount || 1;
   for (let i = 0; i < Math.max(count, 1); i++) {
     const r = await applyOc({
       gpuIndex: i,
@@ -344,11 +351,10 @@ async function execCommand(cmd) {
         break;
       }
       case 'reset_oc': {
-        for (let i = 0; i < 8; i++) {
-          await probeGpus().catch(() => {});
-          await resetOcForGpu(i);
-        }
-        out.output = '已尝试恢复默认频率';
+        const gpu = await readGpus();
+        const indices = gpu.gpus.length ? gpu.gpus.map((g, idx) => g.index ?? idx) : [0];
+        for (const i of indices) await resetOcForGpu(i);
+        out.output = `已尝试恢复 ${indices.length} 张 GPU 的默认频率`;
         break;
       }
       case 'reboot': {
@@ -373,11 +379,13 @@ async function execCommand(cmd) {
         break;
       }
       case 'update_agent': {
+        if (!config.allowUpdate) throw new Error('本机配置禁止远程在线升级');
         out.output = await selfUpdate(cmd.payload || null);
         break;
       }
       // ───────── 在线升级 ─────────
       case 'update_miner': {
+        if (!config.allowUpdate) throw new Error('本机配置禁止远程在线升级');
         const pkg = cmd.payload || {};
         if (!pkg.url || !pkg.version) throw new Error('缺少升级包信息');
         const progress = makeProgress(pkg.jobId);
@@ -398,6 +406,7 @@ async function execCommand(cmd) {
         break;
       }
       case 'rollback_miner': {
+        if (!config.allowUpdate) throw new Error('本机配置禁止远程在线升级');
         const id = String(cmd.payload?.id || ctx.profile?.miner || '');
         if (!id) throw new Error('缺少矿工 id');
         const r = await updater.rollbackMiner(id);
@@ -410,6 +419,7 @@ async function execCommand(cmd) {
         break;
       }
       case 'update_system': {
+        if (!config.allowUpdate) throw new Error('本机配置禁止远程在线升级');
         const pkg = cmd.payload || {};
         if (!pkg.url) throw new Error('缺少组件包信息');
         const progress = makeProgress(pkg.jobId);
@@ -452,7 +462,7 @@ async function execCommand(cmd) {
 async function selfUpdate(pkg = null) {
   const progress = makeProgress(pkg?.jobId);
   const staged = await updater.stageAgentUpdate(
-    pkg || { url: '/api/agent/bundle', sha256: null, version: VERSION },
+    pkg || { url: '/api/agent/bundle.tar.gz', sha256: null, version: VERSION },
     progress,
   );
   const dir = config.workDir;
@@ -467,16 +477,27 @@ $ErrorActionPreference='Stop'
 Start-Sleep -Seconds 2
 $dir = '${dir.replace(/'/g, "''")}'
 $src = '${staged.src.replace(/'/g, "''")}'
+New-Item -ItemType Directory -Force -Path (Join-Path $dir 'agent'), (Join-Path $dir 'shared') | Out-Null
 Copy-Item -Recurse -Force (Join-Path $src 'agent\\*') (Join-Path $dir 'agent')
 Copy-Item -Recurse -Force (Join-Path $src 'shared\\*') (Join-Path $dir 'shared')
 Remove-Item -Recurse -Force '${staged.staging.replace(/'/g, "''")}'
-$node = (Get-Command node).Source
-Start-Process -FilePath $node -ArgumentList "\\"$dir\\agent\\agent.js\\" --config \\"$dir\\config.json\\"" -WorkingDirectory $dir -WindowStyle Hidden
+$task = Get-ScheduledTask -TaskName 'MinerMonitorAgent' -ErrorAction SilentlyContinue
+if ($task) {
+  Start-ScheduledTask -TaskName 'MinerMonitorAgent'
+} else {
+  $node = (Get-Command node -ErrorAction SilentlyContinue).Source
+  if (-not $node -and (Test-Path 'C:\\Program Files\\nodejs\\node.exe')) { $node = 'C:\\Program Files\\nodejs\\node.exe' }
+  Start-Process -FilePath $node -ArgumentList "\\"$dir\\agent\\agent.js\\" --config \\"$dir\\config.json\\"" -WorkingDirectory $dir -WindowStyle Hidden
+}
 `;
     fs.writeFileSync(script, ps, 'utf8');
-    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], { windowsHide: true }, () => {
-      setTimeout(() => process.exit(0), 1500);
+    const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
     });
+    child.unref();
+    setTimeout(() => process.exit(0), 500);
     return '采集端已下载，正在替换并重启';
   }
 
@@ -622,12 +643,10 @@ async function heartbeat() {
   // 1) 先领命令并执行（独立通道，避免被遥测采集耗时阻塞）
   let pulled = [];
   try {
-    logger.info(`[pull] 拉取命令 token=***${String(state.token || '').slice(-4)} rig=${state.rigId || '-'}`);
     const r = await api('POST', '/api/agent/commands', {});
     pulled = r?.commands || [];
-    logger.info(`[pull] 返回 ${pulled.length} 条`);
   } catch (e) {
-    logger.warn(`[pull] 失败: ${e.message} ${e.status || ''}`);
+    logger.warn(`[pull] 拉取命令失败: ${e.message} ${e.status || ''}`);
   }
   if (pulled.length) logger.info(`收到 ${pulled.length} 条命令: ${pulled.map((c) => c.type).join(', ')}`);
   const pendingResults = [];

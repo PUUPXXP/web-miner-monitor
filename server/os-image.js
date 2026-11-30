@@ -102,7 +102,7 @@ export class OsImage {
         if (out.startedAt) out.elapsedSec = Math.max(0, Math.round((Date.now() - out.startedAt) / 1000));
         const ageSec = (Date.now() - (out.updatedAt || 0)) / 1000;
         // 构建中但 20 分钟没更新 → 认为卡死
-        if (['preparing', 'building', 'publishing'].includes(out.state) && ageSec > 2700) {
+        if (['preparing', 'building', 'publishing'].includes(out.state) && ageSec > 1200) {
           out.stale = true;
           out.message = `构建可能卡住（${Math.round(ageSec / 60)} 分钟无更新）`;
         }

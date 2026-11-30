@@ -107,7 +107,7 @@ async function main() {
   const cfgFile = path.join(WORK, 'config.json');
   fs.writeFileSync(cfgFile, JSON.stringify({
     serverUrl: BASE, token, rigId: rig.id, name: RIG_NAME,
-    workDir: WORK, minerPath: minerRoot, intervalSec: 2,
+    workDir: WORK, minerPath: minerRoot, intervalSec: 2, allowUpdate: true,
   }, null, 2));
   fs.writeFileSync(path.join(WORK, 'agent-state.json'), JSON.stringify({ fingerprint: 'mm-update-e2e', token, rigId: rig.id }));
 

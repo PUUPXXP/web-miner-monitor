@@ -259,6 +259,7 @@ export class DB {
       insertSession: p('INSERT INTO sessions(token, user_id, created_at, expires_at, user_agent) VALUES(?,?,?,?,?)'),
       sessionByToken: p('SELECT s.*, u.username, u.role FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?'),
       deleteSession: p('DELETE FROM sessions WHERE token = ?'),
+      deleteUserSessions: p('DELETE FROM sessions WHERE user_id = ?'),
       purgeSessions: p('DELETE FROM sessions WHERE expires_at < ?'),
 
       allRigs: p('SELECT * FROM rigs ORDER BY name COLLATE NOCASE'),
@@ -329,14 +330,16 @@ export class DB {
     return s;
   }
   deleteSession(token) { this.q.deleteSession.run(token); }
+  deleteUserSessions(userId) { this.q.deleteUserSessions.run(userId); }
 
   // ── rigs ──
-  createRig({ name, group = '默认分组', coin = 'XMR', note = '', enabled = 1, maintenance = 0 }) {
-    const id = randomId(9);
-    const token = 'rig_' + randomId(24);
+  createRig({ id = null, token = null, name, group = '默认分组', coin = 'XMR', flightSheetId = null, note = '', enabled = 1, maintenance = 0, fingerprint = null }) {
+    const rigId = id || randomId(9);
+    const rigToken = token || ('rig_' + randomId(24));
     const t = now();
-    this.q.insertRig.run(id, name, token, group, coin, null, enabled ? 1 : 0, maintenance ? 1 : 0, note, t, t, t);
-    return this.rigById(id);
+    this.q.insertRig.run(rigId, name, rigToken, group, coin, flightSheetId || null, enabled ? 1 : 0, maintenance ? 1 : 0, note, t, t, t);
+    if (fingerprint) this.bindFingerprint(rigId, fingerprint);
+    return this.rigById(rigId);
   }
   rigById(id) { return this.q.rigById.get(id); }
   rigByToken(token) { return this.q.rigByToken.get(token); }

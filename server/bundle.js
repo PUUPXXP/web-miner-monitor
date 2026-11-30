@@ -82,20 +82,29 @@ export function makeZip(files) {
   return Buffer.concat([...locals, centralBuf, end]);
 }
 
-const REQUIRED = ['agent.js', 'gpu.js', 'miner.js', 'sys.js', 'package.json'];
-
 export function buildAgentZip(projectRoot) {
   const agentDir = path.join(projectRoot, 'agent');
   const sharedDir = path.join(projectRoot, 'shared');
   const files = {};
-  for (const f of REQUIRED) {
-    const p = path.join(agentDir, f);
-    if (!fs.existsSync(p)) continue;
-    files[`agent/${f}`] = fs.readFileSync(p);
-  }
-  for (const f of fs.readdirSync(sharedDir)) {
-    if (f.endsWith('.js')) files[`shared/${f}`] = fs.readFileSync(path.join(sharedDir, f));
-  }
+  const skip = /(^|\/)(agent-state\.json|config\.json|logs\/|backup\/|staging\/|miners\/|node_modules\/|\.log$)/;
+  const addDir = (dir, prefix) => {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = `${prefix}${e.name}`;
+      if (skip.test(rel)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) addDir(full, `${rel}/`);
+      else files[rel] = fs.readFileSync(full);
+    }
+  };
+  addDir(agentDir, 'agent/');
+  addDir(sharedDir, 'shared/');
+  // 必须提供 type: module 的 package.json，否则 Node.js 在独立安装目录下无法解析 ESM
+  files['package.json'] = JSON.stringify({
+    name: 'miner-monitor-agent',
+    version: '1.0.0',
+    private: true,
+    type: 'module',
+  }, null, 2) + '\n';
   return makeZip(files);
 }
 
@@ -112,13 +121,17 @@ $RigId   = '${rigId}'
 $Token   = '${token}'
 $Install = 'C:\\ProgramData\\MinerMonitor'
 $NodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $NodeExe -and (Test-Path 'C:\\Program Files\\nodejs\\node.exe')) { $NodeExe = 'C:\\Program Files\\nodejs\\node.exe' }
 
 if (-not $NodeExe) {
   Write-Host "[1/4] 未检测到 Node.js，正在下载官方 LTS ..." -ForegroundColor Cyan
   $msi = Join-Path $env:TEMP 'node-lts.msi'
   Invoke-WebRequest -Uri 'https://nodejs.org/dist/v22.14.0/node-v22.14.0-x64.msi' -OutFile $msi -UseBasicParsing
   Start-Process msiexec.exe -ArgumentList "/i \`"$msi\`" /qn ADDLOCAL=ALL" -Wait
+  # 刷新当前 PowerShell 会话 PATH，并兜底检查默认安装路径
+  $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
   $NodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+  if (-not $NodeExe -and (Test-Path 'C:\\Program Files\\nodejs\\node.exe')) { $NodeExe = 'C:\\Program Files\\nodejs\\node.exe' }
   if (-not $NodeExe) { throw 'Node.js 安装失败，请手动安装后重试：https://nodejs.org/' }
 }
 
@@ -133,14 +146,18 @@ if (-not (Test-Path (Join-Path $Install 'agent\\agent.js'))) { throw '解压失�
 
 Write-Host "[3/4] 写入配置 ..." -ForegroundColor Cyan
 $cfg = [ordered]@{
-  serverUrl = $Server
-  token     = $Token
-  rigId     = $RigId
-  name      = '${(name || '').replace(/'/g, "''")}'
+  serverUrl   = $Server
+  token       = $Token
+  rigId       = $RigId
+  name        = '${(name || '').replace(/'/g, "''")}'
+  workDir     = $Install
+  minerPath   = (Join-Path $Install 'miners')
   intervalSec = 5
   allowUpdate = $true
 }
-$cfg | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $Install 'config.json') -Encoding UTF8
+$cfgJson = $cfg | ConvertTo-Json -Depth 5
+# 显式使用无 BOM UTF-8，避免 PowerShell 5.1 写入 BOM 导致 JSON.parse 失败
+[System.IO.File]::WriteAllText((Join-Path $Install 'config.json'), $cfgJson, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "[4/4] 注册开机自启计划任务 ..." -ForegroundColor Cyan
 $taskName = 'MinerMonitorAgent'

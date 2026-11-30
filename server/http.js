@@ -81,9 +81,13 @@ export function readBody(req, limit = 2 * 1024 * 1024) {
   });
 }
 
-export function clientIp(req) {
-  const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return fwd || (req.socket.remoteAddress || '').replace(/^::ffff:/, '');
+export function clientIp(req, { trustProxy = process.env.MM_TRUST_PROXY === 'true' } = {}) {
+  const remote = (req.socket?.remoteAddress || '').replace(/^::ffff:/, '');
+  if (trustProxy) {
+    const fwd = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (fwd) return fwd;
+  }
+  return remote;
 }
 
 export function prefersJson(req) {

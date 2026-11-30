@@ -8,48 +8,71 @@ export class Watchdog {
     this.restarts = 0;
     this.lastRestartAt = null;
     this.reason = null;
-    this.state = 'idle';       // idle | ok | warn | cooling
+    this.state = 'idle';       // idle | ok | warn | hot | cooling | restarting | blocked | disabled
     this.recentRestarts = [];  // 重启时间戳，用于避免死循环
     this.hashSamples = [];     // { t, h }
     this.lastCrashRestartAt = 0;
     this.hotSince = 0;
+    this.coolingDown = false;  // 过热停机冷却期，期间禁止崩溃重启分支强行拉起矿工
   }
 
   /** 每次心跳调用。返回是否需要动作（内部已执行或标记） */
   async check({ profile, minerState, stats, tempMax, enabled }) {
     if (!profile || !enabled) {
       this.state = 'idle';
+      this.coolingDown = false;
+      this.hotSince = 0;
       return { action: null };
     }
     const wd = profile.watchdog || {};
     if (wd.enabled === false) {
       this.state = 'disabled';
+      this.coolingDown = false;
+      this.hotSince = 0;
       return { action: null };
     }
     const t = now();
     const cfg = {
       maxTempC: num(wd.maxTempC) ?? 85,
-      minHashratePercent: num(wd.minHashratePercent) ?? 60,
+      minHashratePercent: num(wd.minHashratePercent) ?? 60, // 最低算力占比（低于基准该百分比即重启）
       crashRestart: wd.crashRestart !== false,
       restartDelaySec: num(wd.restartDelaySec) ?? 10,
       maxRestartsPerHour: num(wd.maxRestartsPerHour) ?? 20,
       hashDropGraceSec: num(wd.hashDropGraceSec) ?? 180,
+      coolHysteresisC: num(wd.coolHysteresisC) ?? 5,
     };
 
-    // 1) 过热保护
+    // 1) 过热保护（带回差冷却，绝不穿透到崩溃重启）
     if (tempMax !== null && tempMax >= cfg.maxTempC) {
       if (!this.hotSince) this.hotSince = t;
-      this.state = 'hot';
-      // 持续 30 秒过热则停止矿工，等温度降下来
+      this.state = this.coolingDown ? 'cooling' : 'hot';
+      // 持续 30 秒过热则停止矿工，进入冷却期
       if (t - this.hotSince > 30_000 && minerState === 'running') {
         this.log?.warn?.(`GPU 温度 ${tempMax}°C 超过 ${cfg.maxTempC}°C，停止矿工保护硬件`);
         await this.runner.stop();
+        this.coolingDown = true;
+        this.state = 'cooling';
         this.hotSince = t;
         return { action: 'stopped-hot', detail: `温度 ${tempMax}°C 超过阈值` };
       }
+      // 仍在高温状态下，如果矿工已停机则保持冷却，绝不拉起
+      if (this.coolingDown || minerState !== 'running') {
+        this.state = 'cooling';
+        return { action: 'cooling', detail: `等待降温（当前 ${tempMax}°C，阈值 ${cfg.maxTempC}°C）` };
+      }
     } else {
       this.hotSince = 0;
-      if (this.state === 'hot') this.state = 'ok';
+      if (this.coolingDown) {
+        // 温度需降至 maxTempC - coolHysteresisC 以下才解除冷却，防止临界点反复启停
+        if (tempMax !== null && tempMax > cfg.maxTempC - cfg.coolHysteresisC) {
+          this.state = 'cooling';
+          return { action: 'cooling', detail: `冷却中（当前 ${tempMax}°C，需降至 ${cfg.maxTempC - cfg.coolHysteresisC}°C）` };
+        }
+        this.coolingDown = false;
+        this.state = 'ok';
+      } else if (this.state === 'hot') {
+        this.state = 'ok';
+      }
     }
 
     // 2) 崩溃重启
@@ -77,14 +100,16 @@ export class Watchdog {
         const older = this.hashSamples.slice(0, -6).map((s) => s.h).filter((v) => v > 0);
         const baseline = older.length ? older.reduce((a, b) => a + b, 0) / older.length : null;
         const runningFor = this.hashSamples[0] ? t - this.hashSamples[0].t : 0;
-        const dropped = baseline && baseline > 0 ? (1 - recentAvg / baseline) * 100 : 0;
+        const retainedPct = baseline && baseline > 0 ? (recentAvg / baseline) * 100 : 100;
+        const dropped = baseline && baseline > 0 ? Math.max(0, 100 - retainedPct) : 0;
         const zero = recentAvg === 0 && this.hashSamples.length >= 12;
-        if ((zero || dropped >= cfg.minHashratePercent) && runningFor > cfg.hashDropGraceSec * 1000) {
+        const belowMin = baseline && baseline > 0 && retainedPct < cfg.minHashratePercent;
+        if ((zero || belowMin) && runningFor > cfg.hashDropGraceSec * 1000) {
           if (!this._allowRestart(cfg.maxRestartsPerHour)) {
             this.state = 'blocked';
             return { action: 'blocked' };
           }
-          const why = zero ? '算力为 0' : `算力下降 ${Math.round(dropped)}%`;
+          const why = zero ? '算力为 0' : `算力降至基准 ${Math.round(retainedPct)}%（下降 ${Math.round(dropped)}%）`;
           const r = await this._restart(profile, why);
           this.hashSamples = [];
           return { action: 'restarted', ...r };
@@ -93,7 +118,7 @@ export class Watchdog {
       if (this.state === 'idle') this.state = 'ok';
     }
 
-    if (this.state !== 'hot') this.state = 'ok';
+    if (this.state !== 'hot' && this.state !== 'cooling') this.state = 'ok';
     return { action: null };
   }
 

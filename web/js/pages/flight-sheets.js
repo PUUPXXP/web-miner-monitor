@@ -167,7 +167,7 @@ export function FlightSheetsPage(root, props = {}) {
       h('div', { class: 'field' }, h('label', { class: 'flex' }, wdEnabled, '启用看门狗')),
       h('div', { class: 'field' }, h('label', { class: 'flex' }, wdCrash, '崩溃自动重启')),
       h('div', { class: 'field' }, h('label', {}, '温度上限 (°C)'), wdTemp),
-      h('div', { class: 'field' }, h('label', {}, '算力下降阈值 (%)'), wdDrop),
+      h('div', { class: 'field' }, h('label', {}, '最低算力占比 (%)'), wdDrop),
     ));
     form.appendChild(h('label', { class: 'flex', style: { gap: '8px', cursor: 'pointer', marginBottom: '16px' } }, autoStart, '采集端启动时自动开始挖矿'));
 

@@ -27,7 +27,7 @@ export function createPlatform() {
       try {
         const j = JSON.parse(r.stdout.trim().split(/\r?\n/).pop());
         if (!j?.Id) return null;
-        return { pid: j.Id, startedAt: j.StartTime ? Date.parse(j.StartTime) : null };
+        return { pid: j.Id, startedAt: parsePsDate(j.StartTime) };
       } catch {
         return null;
       }
@@ -60,4 +60,14 @@ export function createPlatform() {
       return '已注册计划任务 MinerMonitorAgent（SYSTEM，开机自启）';
     },
   };
+}
+
+function parsePsDate(v) {
+  if (!v) return null;
+  if (typeof v === 'number' && Number.isFinite(v)) return v;
+  const s = String(v);
+  const m = s.match(/\/Date\((\d+)\)\//);
+  if (m) return Number(m[1]);
+  const t = Date.parse(s);
+  return Number.isNaN(t) ? null : t;
 }

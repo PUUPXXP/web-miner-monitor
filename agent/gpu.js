@@ -212,7 +212,8 @@ export async function applyOc({ gpuIndex = 0, powerLimitW, coreClockOffset, memC
       // nvidia-settings 需要 X display；无显示器时由 GPU 固件自动控速
       results.push(await runFile('nvidia-settings', ['-a', `[gpu:${idx}]/GPUFanControlState=1`, '-a', `[fan:${idx}]/GPUTargetFanSpeed=${fan}`]));
     } else {
-      results.push(await runFile('nvidia-smi', ['-i', idx, '-fs', String(fan)]));
+      // Windows 下 nvidia-smi 无调风扇参数（不存在 -fs），跳过以避免整个超频命令误报失败
+      results.push({ ok: true, stdout: 'Windows 下 nvidia-smi 不支持设风扇，请通过矿工参数或显卡工具控制', stderr: '' });
     }
   }
   return {

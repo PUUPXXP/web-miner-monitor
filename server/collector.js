@@ -114,9 +114,14 @@ export class Collector {
    */
   handleHeartbeat(rig, body, ip) {
     this._touch(rig.id, { ip, source: 'HTTP' });
-    if (body?.stats || body?.gpus) this.ingest(rig.id, body.stats || body);
-    else if (body?.hello) {
-      if (body.version) this.db.updateRig(rig.id, { agent_version: String(body.version).slice(0, 40) });
+    if (body?.stats || body?.gpus) {
+      this.ingest(rig.id, body.stats || body);
+    } else if (body?.hello) {
+      const ver = String(body.version || '').slice(0, 40);
+      if (ver) {
+        this.db.updateRig(rig.id, { agent_version: ver });
+        this._settleAgentUpdates(rig.id, ver);
+      }
     }
     // 注意：命令统一由 /api/agent/commands 拉取，心跳不再领取命令，
     // 避免"心跳先领走、采集端却没处理"的丢失问题。
@@ -279,6 +284,8 @@ export class Collector {
       update_state: data.availableUpdates ? JSON.stringify(data.availableUpdates) : rig.update_state,
       os_image_version: data.agent?.osImage || rig.os_image_version,
     });
+
+    if (data.agent?.version) this._settleAgentUpdates(rigId, data.agent.version);
 
     const lastSample = this.lastSampleAt.get(rigId) || 0;
     if (ts - lastSample >= SAMPLE_INTERVAL_MS && gpus.length) {

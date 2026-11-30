@@ -146,7 +146,7 @@ export class AlertEngine {
     await Promise.allSettled(tasks);
   }
 
-  async sendTelegram(cfg, text) {
+  async sendTelegram(cfg, text, { throwOnError = false } = {}) {
     try {
       const url = `https://api.telegram.org/bot${cfg.botToken}/sendMessage`;
       const r = await fetch(url, {
@@ -155,35 +155,51 @@ export class AlertEngine {
         body: JSON.stringify({ chat_id: cfg.chatId, text, disable_web_page_preview: true }),
         signal: AbortSignal.timeout(10_000),
       });
-      if (!r.ok) this.log?.warn?.(`Telegram 通知失败: HTTP ${r.status}`);
+      if (!r.ok) {
+        this.log?.warn?.(`Telegram 通知失败: HTTP ${r.status}`);
+        if (throwOnError) throw new Error(`Telegram 通知失败: HTTP ${r.status}`);
+      }
     } catch (e) {
       this.log?.warn?.(`Telegram 通知异常: ${e.message}`);
+      if (throwOnError) throw e;
     }
   }
 
-  async sendDiscord(webhookUrl, text) {
+  async sendDiscord(webhookUrl, text, { throwOnError = false } = {}) {
     try {
-      await fetch(webhookUrl, {
+      assertSafeWebhookUrl(webhookUrl);
+      const r = await fetch(webhookUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ content: `**矿机告警**\n${text}` }),
         signal: AbortSignal.timeout(10_000),
       });
+      if (!r.ok) {
+        this.log?.warn?.(`Discord 通知失败: HTTP ${r.status}`);
+        if (throwOnError) throw new Error(`Discord 通知失败: HTTP ${r.status}`);
+      }
     } catch (e) {
       this.log?.warn?.(`Discord 通知异常: ${e.message}`);
+      if (throwOnError) throw e;
     }
   }
 
-  async sendWebhook(url, payload) {
+  async sendWebhook(url, payload, { throwOnError = false } = {}) {
     try {
-      await fetch(url, {
+      assertSafeWebhookUrl(url);
+      const r = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(10_000),
       });
+      if (!r.ok) {
+        this.log?.warn?.(`Webhook 通知失败: HTTP ${r.status}`);
+        if (throwOnError) throw new Error(`Webhook 通知失败: HTTP ${r.status}`);
+      }
     } catch (e) {
       this.log?.warn?.(`Webhook 通知异常: ${e.message}`);
+      if (throwOnError) throw e;
     }
   }
 
@@ -193,17 +209,38 @@ export class AlertEngine {
     const notif = settings.notifications || {};
     if (channel === 'telegram') {
       if (!notif.telegram?.botToken) throw new Error('未配置 Telegram Bot Token');
-      await this.sendTelegram(notif.telegram, '✅ 矿机监控：Telegram 通知测试成功');
+      await this.sendTelegram(notif.telegram, '✅ 矿机监控：Telegram 通知测试成功', { throwOnError: true });
     } else if (channel === 'discord') {
       if (!notif.discord?.webhookUrl) throw new Error('未配置 Discord Webhook');
-      await this.sendDiscord(notif.discord.webhookUrl, '✅ 矿机监控：Discord 通知测试成功');
+      await this.sendDiscord(notif.discord.webhookUrl, '✅ 矿机监控：Discord 通知测试成功', { throwOnError: true });
     } else if (channel === 'webhook') {
       if (!notif.webhook?.url) throw new Error('未配置 Webhook 地址');
-      await this.sendWebhook(notif.webhook.url, { message: '✅ 矿机监控：Webhook 测试成功', ts: now() });
+      await this.sendWebhook(notif.webhook.url, { message: '✅ 矿机监控：Webhook 测试成功', ts: now() }, { throwOnError: true });
     } else {
       throw new Error('未知通知渠道');
     }
   }
+}
+
+/** 校验通知目标地址，阻止向回环/内网/云元数据地址发起 SSRF（可通过 MM_ALLOW_PRIVATE_WEBHOOK=true 放行） */
+export function assertSafeWebhookUrl(rawUrl) {
+  let u;
+  try { u = new URL(String(rawUrl || '')); } catch { throw new Error('通知地址格式无效'); }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
+    throw new Error('通知地址仅支持 http/https 协议');
+  }
+  if (process.env.MM_ALLOW_PRIVATE_WEBHOOK === 'true') return u.toString();
+  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  if (
+    host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
+    host === '0.0.0.0' || host === '::' || host === '::1' ||
+    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host)
+  ) {
+    throw new Error('禁止将通知地址指向本机或内网地址（如需允许请设置 MM_ALLOW_PRIVATE_WEBHOOK=true）');
+  }
+  return u.toString();
 }
 
 function compare(value, cmp, threshold) {

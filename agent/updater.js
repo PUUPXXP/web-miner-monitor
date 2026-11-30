@@ -153,14 +153,33 @@ export class Updater {
   async extract(archive, destDir) {
     rmrf(destDir);
     fs.mkdirSync(destDir, { recursive: true });
-    if (IS_WIN) {
-      if (/\.zip$/i.test(archive)) {
+    // 通过魔数判断是否为 ZIP（PK\x03\x04），不依赖临时文件名后缀
+    let isZip = /\.zip$/i.test(archive);
+    if (!isZip) {
+      try {
+        const fd = fs.openSync(archive, 'r');
+        const head = Buffer.alloc(4);
+        fs.readSync(fd, head, 0, 4, 0);
+        fs.closeSync(fd);
+        isZip = head[0] === 0x50 && head[1] === 0x4b;
+      } catch { /* ignore */ }
+    }
+    if (isZip) {
+      let zipPath = archive;
+      if (IS_WIN && !/\.zip$/i.test(zipPath)) {
+        zipPath = `${archive}.zip`;
+        fs.copyFileSync(archive, zipPath);
+      }
+      if (IS_WIN) {
         const r = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-          `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`], { timeout: 300000 });
+          `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${destDir.replace(/'/g, "''")}' -Force`], { timeout: 300000 });
         if (!r.ok) throw new Error(`解压失败: ${r.stderr || r.error}`);
       } else {
-        const r = await runCmd('tar', ['-xzf', archive, '-C', destDir], { timeout: 300000 });
-        if (!r.ok) throw new Error(`解压失败: ${r.stderr || r.error}`);
+        const r = await runCmd('unzip', ['-o', zipPath, '-d', destDir], { timeout: 300000 });
+        if (!r.ok) {
+          const r2 = await runCmd('tar', ['-xf', zipPath, '-C', destDir], { timeout: 300000 });
+          if (!r2.ok) throw new Error(`解压失败: ${r.stderr || r2.stderr || r.error}`);
+        }
       }
     } else {
       const r = await runCmd('tar', ['-xzf', archive, '-C', destDir], { timeout: 300000 });
