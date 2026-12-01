@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createReadStream } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 
 export const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -68,7 +69,16 @@ export function readBody(req, limit = 2 * 1024 * 1024) {
     });
     req.on('end', () => {
       if (!chunks.length) return resolve(null);
-      const buf = Buffer.concat(chunks);
+      let buf = Buffer.concat(chunks);
+      const enc = String(req.headers['content-encoding'] || '').toLowerCase();
+      if (enc.includes('gzip')) {
+        try {
+          buf = gunzipSync(buf, { maxOutputLength: limit });
+        } catch (e) {
+          if (e?.code === 'ERR_BUFFER_TOO_LARGE') return reject(new HttpError(413, '解压后请求体过大'));
+          return reject(new HttpError(400, 'gzip 请求体解压失败'));
+        }
+      }
       const type = String(req.headers['content-type'] || '');
       const text = buf.toString('utf8');
       if (type.includes('application/json') || text.trim().startsWith('{') || text.trim().startsWith('[')) {

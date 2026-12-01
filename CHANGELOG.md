@@ -11,6 +11,17 @@
 > - MinerOS 镜像构建：[os/CHANGELOG.md](os/CHANGELOG.md)
 > - 服务器部署配置：[deploy/CHANGELOG.md](deploy/CHANGELOG.md)
 
+## v1.4.6 (2026-12-01)
+
+### 优化与修复
+- **弱网抗丢包：心跳 `gzip` 压缩 + 增量瘦身**（`agent/agent.js`、`server/http.js`、`server/collector.js`）：
+  - 采集端 `POST /api/agent/heartbeat` 请求体超过 512B 时自动启用 `Content-Encoding: gzip` 压缩（兼容旧版服务端自动回退明文 JSON），并仅在首次、内容变化或每 5 分钟全量对齐时携带 `logs`、`secondaryLogs`、`availableUpdates`，将常规心跳压至单 TCP 包（< 1 KB）以内，显著缓解 PPPoE/路由器 MTU 黑洞与高丢包线路下的误判离线。
+  - 服务端 `readBody()` 新增 `gzip` 解压支持（带解压体积上限防炸弹），`collector.js` 在增量心跳省略日志/升级清单时自动保留上次缓存，离线判定超时改为读取系统设置 `offlineAfterSec`（默认 45s）。
+- **修复 MinerOS 镜像构建自检误报 15 项缺失**（`os/build/verify-image.sh`）：
+  - 剥离 `unsquashfs -l` 输出行首的 `squashfs-root` 前缀后再执行关键文件存在性匹配，消除全部 15 个关键文件被误报缺失的问题。
+
+---
+
 ## v1.4.5 (2026-12-01)
 
 ### 新增

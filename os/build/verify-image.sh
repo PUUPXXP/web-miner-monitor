@@ -48,10 +48,11 @@ fi
 ok "找到 $(basename "$SQ")（$(du -h "$SQ" | cut -f1)）"
 
 LIST="$WORK/list.txt"
-if ! unsquashfs -l "$SQ" > "$LIST" 2>/dev/null; then
+if ! unsquashfs -l "$SQ" > "$LIST.raw" 2>/dev/null; then
   warn "unsquashfs 不可用，跳过内容检查"
   exit "$FAIL"
 fi
+sed 's|^squashfs-root||' "$LIST.raw" > "$LIST"
 
 check_file() {
   if grep -qxF "$1" "$LIST"; then ok "存在 $1"; else bad "缺少 $1"; fi

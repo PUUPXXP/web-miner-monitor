@@ -293,7 +293,9 @@ export class Collector {
       secondaryAccepted,
       secondaryRejected,
       secondaryMiner: data.secondaryMiner || null,
-      secondaryLogs: data.secondaryLogs || [],
+      logs: data.logs ?? prev?.logs ?? [],
+      secondaryLogs: data.secondaryLogs ?? prev?.secondaryLogs ?? [],
+      availableUpdates: data.availableUpdates ?? prev?.availableUpdates ?? null,
       hashrateHistory: [...(prev?.hashrateHistory || []), { t: ts, h: totalHash ?? 0 }].slice(-240),
     };
     this.live.set(rigId, live);
@@ -364,17 +366,23 @@ export class Collector {
     this.broadcastRig(rigId);
   }
 
+  _timeoutMs() {
+    const sec = num(this.db.setting('offlineAfterSec'));
+    return sec && sec >= 15 ? Math.round(sec * 1000) : LIVE_TIMEOUT_MS;
+  }
+
   /** 定期巡检：离线判定 */
   tick() {
     const t = now();
+    const timeoutMs = this._timeoutMs();
     for (const [rigId, agent] of this.agents) {
-      if (t - (agent.lastSeen || 0) > LIVE_TIMEOUT_MS) {
+      if (t - (agent.lastSeen || 0) > timeoutMs) {
         try { agent.conn?.close(4001, 'timeout'); } catch { /* ignore */ }
         this._setOffline(rigId, '心跳超时');
       }
     }
     for (const rig of this.db.listRigs()) {
-      if (rig.online && !this.agents.has(rig.id) && t - (rig.last_seen || 0) > LIVE_TIMEOUT_MS) {
+      if (rig.online && !this.agents.has(rig.id) && t - (rig.last_seen || 0) > timeoutMs) {
         this._setOffline(rig.id, '心跳超时');
       }
     }
@@ -511,14 +519,14 @@ function sanitizeStats(msg) {
     miner: sanitizeMiner(msg.miner),
     // 副矿工（双挖）：单挖矿机上报中不存在该字段，保持 null
     secondaryMiner: msg.secondaryMiner ? sanitizeMiner(msg.secondaryMiner) : null,
-    secondaryLogs: Array.isArray(msg.secondaryLogs) ? msg.secondaryLogs.slice(-40).map((l) => String(l).slice(0, 300)) : [],
+    secondaryLogs: Array.isArray(msg.secondaryLogs) ? msg.secondaryLogs.slice(-40).map((l) => String(l).slice(0, 300)) : null,
     watchdog: {
       restarts: num(msg.watchdog?.restarts) ?? 0,
       lastRestartAt: num(msg.watchdog?.lastRestartAt),
       reason: msg.watchdog?.reason ? String(msg.watchdog.reason).slice(0, 200) : null,
       state: String(msg.watchdog?.state || 'idle').slice(0, 20),
     },
-    logs: Array.isArray(msg.logs) ? msg.logs.slice(-40).map((l) => String(l).slice(0, 300)) : [],
+    logs: Array.isArray(msg.logs) ? msg.logs.slice(-40).map((l) => String(l).slice(0, 300)) : null,
   };
 }
 

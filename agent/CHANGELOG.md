@@ -3,6 +3,12 @@
 > **模块职责**：运行在 Windows / Linux（MinerOS）矿机上的采集端守护进程，负责 GPU/系统遥测上报、主/副矿工双进程生命周期管理、看门狗保活、显卡超频、在线热更新与远程 SSH 启用。
 > **协作规范**：后续修改 `agent/` 下任何文件时，请在此文件顶部追加记录，并在根目录 `../CHANGELOG.md` 同步摘要。
 
+## v1.4.6 (2026-12-01)
+
+- **`agent.js`（弱网抗丢包优化）**：
+  - `api()` 支持对大于 512B 的 `POST /api/agent/heartbeat` 请求自动启用 `gzip` 压缩（旧服务端返回 400/415 时自动回退明文 JSON）。
+  - `buildStats()` 仅在首次、内容哈希变化或每 5 分钟全量对齐时携带 `logs`、`secondaryLogs` 与 `availableUpdates`，将常规心跳体积压入单个 TCP 分段以内。
+
 ## v1.4.5 (2026-12-01)
 
 - **`agent.js`（Windows 历史挖矿启动项一次性自动清理）**：

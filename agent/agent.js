@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { num, now, sleep, sha256 } from '../shared/util.js';
@@ -100,16 +101,37 @@ if (config.token) state.token = config.token;
 if (config.rigId) state.rigId = config.rigId;
 
 // ───────── HTTP 客户端 ─────────
-async function api(method, apiPath, body, timeout = 20_000) {
+async function api(method, apiPath, body, timeout = 20_000, { gzip = false } = {}) {
   const headers = { accept: 'application/json' };
-  if (body !== undefined) headers['content-type'] = 'application/json';
+  let payload;
+  let usedGzip = false;
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    const raw = JSON.stringify(body);
+    if (gzip && Buffer.byteLength(raw) > 512) {
+      const gz = gzipSync(raw);
+      if (gz.length < Buffer.byteLength(raw)) {
+        headers['content-encoding'] = 'gzip';
+        payload = gz;
+        usedGzip = true;
+      } else {
+        payload = raw;
+      }
+    } else {
+      payload = raw;
+    }
+  }
   if (state.token) headers['x-rig-token'] = state.token;
   const r = await fetch(config.serverUrl + apiPath, {
     method,
     headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body: payload,
     signal: AbortSignal.timeout(timeout),
   });
+  // 兼容旧版未支持 gzip 解压的服务端：自动回退为明文 JSON 重试一次
+  if (usedGzip && (r.status === 400 || r.status === 415)) {
+    return api(method, apiPath, body, timeout, { gzip: false });
+  }
   const text = await r.text();
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch { json = { _raw: text.slice(0, 300) }; }
@@ -151,6 +173,8 @@ const ctx = {
   lastHeartbeatAt: 0,
   lastCommandIds: new Set(),
   manualStoppedSlots: new Set(), // 管理员手动 stop 的槽位，避免看门狗误判崩溃自动拉起
+  lastSentHashes: { logs: null, secLogs: null, updates: null },
+  lastFullSentAt: 0,
   fakeGpu: null,
 };
 
@@ -1168,8 +1192,14 @@ async function buildStats() {
 
   // 可用升级（带 5 分钟缓存，避免每次心跳都请求）
   const available = await refreshAvailableUpdates(miner.minerVersions);
+  const logs = runner.logs || [];
+  const secLogs = secondaryRunner.logs || [];
+  const forceFull = !ctx.lastFullSentAt || (now() - ctx.lastFullSentAt > 5 * 60_000);
+  const logsHash = sha256(JSON.stringify(logs));
+  const secLogsHash = sha256(JSON.stringify(secLogs));
+  const updatesHash = sha256(JSON.stringify(available));
 
-  return {
+  const payload = {
     type: 'stats',
     seq: ++ctx.seq,
     agent: { version: VERSION, hostname: os.hostname(), osImage: osDescription() },
@@ -1178,16 +1208,19 @@ async function buildStats() {
     gpuError: ctx.gpuError,
     miner,
     secondaryMiner,
-    secondaryLogs: secondaryRunner.logs || [],
-    availableUpdates: available,
     watchdog: {
       restarts: watchdog.restarts,
       lastRestartAt: watchdog.lastRestartAt,
       reason: watchdog.reason,
       state: watchdog.state,
     },
-    logs: runner.logs || [],
   };
+  // 弱网瘦身：仅在首次、每 5 分钟全量对齐或内容变化时携带日志与升级清单，其余心跳压至单包以内
+  if (forceFull || logsHash !== ctx.lastSentHashes.logs) payload.logs = logs;
+  if (forceFull || secLogsHash !== ctx.lastSentHashes.secLogs) payload.secondaryLogs = secLogs;
+  if (forceFull || updatesHash !== ctx.lastSentHashes.updates) payload.availableUpdates = available;
+
+  return { payload, sentHashes: { logs: logsHash, secLogs: secLogsHash, updates: updatesHash }, full: forceFull };
 }
 
 async function heartbeat() {
@@ -1215,11 +1248,11 @@ async function heartbeat() {
     }
   }
 
-  // 2) 上报遥测
-  const stats = await buildStats();
+  // 2) 上报遥测（启用 gzip 压缩 + 增量瘦身，绕开弱网/MTU 大包丢包）
+  const { payload: stats, sentHashes, full } = await buildStats();
   let res;
   try {
-    res = await api('POST', '/api/agent/heartbeat', stats);
+    res = await api('POST', '/api/agent/heartbeat', stats, 20_000, { gzip: true });
   } catch (e) {
     if (e.status === 401) {
       logger.warn('矿机密钥失效，尝试重新注册...');
@@ -1227,12 +1260,14 @@ async function heartbeat() {
         logger.error(`重新注册失败: ${e2.message}`);
         throw e2;
       }
-      res = await api('POST', '/api/agent/heartbeat', stats);
+      res = await api('POST', '/api/agent/heartbeat', stats, 20_000, { gzip: true });
     } else {
       throw e;
     }
   }
   ctx.lastHeartbeatAt = now();
+  ctx.lastSentHashes = sentHashes;
+  if (full) ctx.lastFullSentAt = ctx.lastHeartbeatAt;
   if (res?.config) await applyServerConfig(res.config);
   // 兼容 WS 通道：命令可能随心跳返回
   for (const cmd of res?.commands || []) {
