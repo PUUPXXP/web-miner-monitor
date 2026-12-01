@@ -25,6 +25,7 @@ export function SettingsPage(root) {
       agentAutoRegister: s.agentAutoRegister !== false,
       heartbeatSec: s.heartbeatSec ?? 5,
       offlineAfterSec: s.offlineAfterSec ?? 45,
+      basePowerW: s.basePowerW ?? 50,
       siteName: s.siteName || '矿机监控中心',
       publicUrl: s.publicUrl || '',
       notifications: {
@@ -47,6 +48,7 @@ export function SettingsPage(root) {
       toggle('允许采集端自动注册', s.agentAutoRegister, (v) => { s.agentAutoRegister = v; }, '开启后新矿机部署后自动出现在列表（推荐）'),
       field('心跳间隔（秒）', numberInput(s.heartbeatSec, (v) => { s.heartbeatSec = v; }), '采集端上报遥测的频率，默认 5 秒'),
       field('离线判定（秒）', numberInput(s.offlineAfterSec, (v) => { s.offlineAfterSec = v; }), '超过该时间未心跳视为离线'),
+      field('默认平台基础功耗偏移（W）', numberInput(s.basePowerW, (v) => { s.basePowerW = v; }), '家用机或无 IPMI 时按「GPU + CPU + 本偏移量」估算整机功耗，默认 50W（可在单机设置中单独覆盖）'),
     ]);
     const notif = section('通知', [
       subTitle('Telegram'),

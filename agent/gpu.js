@@ -163,10 +163,46 @@ export async function probeGpus() {
   return { vendor: amd.available ? 'amd' : 'none', gpus: amd.gpus || [], procs: [], note: nv.error || amd.note || '未检测到可用的 GPU 监控接口' };
 }
 
-let cpuTempCache = { at: 0, value: null };
+let cpuSensorCache = { at: 0, value: { temp: null, power: null } };
+let linuxRaplPrev = null;
+let ipmiPowerCache = { at: 0, value: null };
 let lhmBootstrapState = { inflight: false, lastTryAt: 0 };
 
-/** 按需从服务端中转拉取 LibreHardwareMonitorLib.dll，用于 Windows 读取 EPYC/Ryzen/Intel CPU 温度 */
+/** 判定当前矿机是否为服务器平台（EPYC / Xeon / IPMI 设备） */
+export function isServerPlatform(cpuModel = '', osInfo = '') {
+  if (/epyc|xeon|opteron|threadripper pro|poweredge|proliant|supermicro/i.test(`${cpuModel} ${osInfo}`)) return true;
+  if (process.platform === 'linux' && (fs.existsSync('/dev/ipmi0') || fs.existsSync('/dev/ipmi/0'))) return true;
+  return false;
+}
+
+/** 读取 Linux RAPL CPU 封装功耗（W，支持 Intel 与 AMD EPYC/Ryzen amd_energy/intel_rapl） */
+function readLinuxCpuPower() {
+  try {
+    const base = '/sys/class/powercap';
+    if (!fs.existsSync(base)) return null;
+    const dirs = fs.readdirSync(base).filter((d) => /^intel-rapl:\d+$/.test(d));
+    if (!dirs.length) return null;
+    let totalUj = 0;
+    let count = 0;
+    for (const d of dirs) {
+      const f = path.join(base, d, 'energy_uj');
+      if (!fs.existsSync(f)) continue;
+      const v = Number(fs.readFileSync(f, 'utf8').trim());
+      if (Number.isFinite(v) && v >= 0) { totalUj += v; count++; }
+    }
+    if (!count) return null;
+    const t = now();
+    const prev = linuxRaplPrev;
+    linuxRaplPrev = { t, uj: totalUj };
+    if (!prev || t <= prev.t || totalUj < prev.uj) return null;
+    const watts = (totalUj - prev.uj) / ((t - prev.t) * 1000);
+    return watts > 1 && watts < 2000 ? round(watts, 1) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 按需从服务端中转拉取 LibreHardwareMonitorLib.dll，用于 Windows 读取 EPYC/Ryzen/Intel CPU 温度与功耗 */
 async function ensureLhmDll({ workDir, serverUrl, token, log }) {
   if (process.platform !== 'win32' || !workDir || !serverUrl) return null;
   const lhmDir = path.join(workDir, 'tools', 'lhm');
@@ -210,7 +246,7 @@ async function ensureLhmDll({ workDir, serverUrl, token, log }) {
       };
       walkCopy(tmpDir);
       if (fs.existsSync(dllPath)) {
-        log?.info?.(`已就绪 Windows CPU 温度传感器组件: ${dllPath}`);
+        log?.info?.(`已就绪 Windows CPU 传感器组件: ${dllPath}`);
         return dllPath;
       }
     } finally {
@@ -225,18 +261,21 @@ async function ensureLhmDll({ workDir, serverUrl, token, log }) {
   return fs.existsSync(dllPath) ? dllPath : null;
 }
 
-/** CPU 温度：Linux 从 hwmon 读；Windows 三级回退（已有 LHM/OHM WMI -> LibreHardwareMonitorLib.dll -> 原生 ACPI WMI） */
-export async function readCpuTemperature({ workDir = '', serverUrl = '', token = '', log = null } = {}) {
+/** 读取 CPU 温度 (°C) 与封装功耗 (W)：Linux 走 hwmon+RAPL；Windows 走 LHM/OHM WMI -> LibreHardwareMonitorLib.dll -> ACPI WMI */
+export async function readCpuSensors({ workDir = '', serverUrl = '', token = '', log = null } = {}) {
+  if (now() - cpuSensorCache.at < 8_000) return cpuSensorCache.value;
   if (process.platform === 'linux') {
+    let temp = null;
     try {
       const mod = await import('./platform/linux.js');
-      return mod.readCpuTemp();
-    } catch {
-      return null;
-    }
+      temp = mod.readCpuTemp();
+    } catch { temp = null; }
+    const power = readLinuxCpuPower();
+    const out = { temp, power };
+    cpuSensorCache = { at: now(), value: out };
+    return out;
   }
-  if (process.platform !== 'win32') return null;
-  if (now() - cpuTempCache.at < 8_000) return cpuTempCache.value;
+  if (process.platform !== 'win32') return { temp: null, power: null };
 
   const dllPath = workDir ? path.join(workDir, 'tools', 'lhm', 'LibreHardwareMonitorLib.dll') : '';
   if (workDir && serverUrl && !fs.existsSync(dllPath)) {
@@ -246,45 +285,55 @@ export async function readCpuTemperature({ workDir = '', serverUrl = '', token =
   const safeDll = dllPath.replace(/'/g, "''");
   const ps = [
     "$ErrorActionPreference = 'SilentlyContinue'",
-    '$temp = $null',
+    '$temp = $null; $pwr = $null',
     "foreach ($ns in @('root\\LibreHardwareMonitor','root\\OpenHardwareMonitor')) {",
-    "  $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -Filter \"SensorType='Temperature'\" -ErrorAction SilentlyContinue",
+    "  $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue",
     '  if ($sensors) {',
-    "    $cpu = $sensors | Where-Object { $_.Parent -match 'cpu' -and $_.Value -gt 10 -and $_.Value -lt 125 }",
-    "    $pref = $cpu | Where-Object { $_.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CPU' }",
-    '    $pick = if ($pref) { $pref } else { $cpu }',
-    '    if ($pick) { $temp = ($pick | Measure-Object -Property Value -Maximum).Maximum; break }',
+    "    $cpuT = $sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Parent -match 'cpu' -and $_.Value -gt 10 -and $_.Value -lt 125 }",
+    "    $prefT = $cpuT | Where-Object { $_.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CPU' }",
+    '    $pickT = if ($prefT) { $prefT } else { $cpuT }',
+    '    if ($pickT) { $temp = ($pickT | Measure-Object -Property Value -Maximum).Maximum }',
+    "    $cpuP = $sensors | Where-Object { $_.SensorType -eq 'Power' -and $_.Parent -match 'cpu' -and $_.Value -gt 1 -and $_.Value -lt 1500 }",
+    "    $prefP = $cpuP | Where-Object { $_.Name -match 'Package|PPT|Total|CPU' }",
+    '    $pickP = if ($prefP) { $prefP } else { $cpuP }',
+    '    if ($pickP) { $pwr = ($pickP | Measure-Object -Property Value -Sum).Sum }',
+    '    if ($null -ne $temp -or $null -ne $pwr) { break }',
     '  }',
     '}',
     `$dll = '${safeDll}'`,
-    'if ($null -eq $temp -and $dll -and (Test-Path $dll)) {',
+    'if (($null -eq $temp -or $null -eq $pwr) -and $dll -and (Test-Path $dll)) {',
     '  try {',
     '    Add-Type -Path $dll -ErrorAction Stop',
     '    $comp = New-Object LibreHardwareMonitor.Hardware.Computer',
     '    $comp.IsCpuEnabled = $true',
     '    $comp.Open()',
-    '    $vals = @(); $prefVals = @()',
+    '    $tVals = @(); $tPref = @(); $pPkg = @(); $pAll = @()',
     '    foreach ($hw in $comp.Hardware) {',
     '      $hw.Update()',
-    '      foreach ($s in $hw.Sensors) {',
-    "        if ($s.SensorType.ToString() -eq 'Temperature' -and $null -ne $s.Value -and $s.Value -gt 10 -and $s.Value -lt 125) {",
-    '          $vals += [double]$s.Value',
-    "          if ($s.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CCD') { $prefVals += [double]$s.Value }",
-    '        }',
-    '      }',
-    '      foreach ($sub in $hw.SubHardware) {',
-    '        $sub.Update()',
-    '        foreach ($s in $sub.Sensors) {',
-    "          if ($s.SensorType.ToString() -eq 'Temperature' -and $null -ne $s.Value -and $s.Value -gt 10 -and $s.Value -lt 125) {",
-    '            $vals += [double]$s.Value',
-    "            if ($s.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CCD') { $prefVals += [double]$s.Value }",
-    '          }',
+    '      $allSensors = @($hw.Sensors)',
+    '      foreach ($sub in $hw.SubHardware) { $sub.Update(); $allSensors += @($sub.Sensors) }',
+    '      foreach ($s in $allSensors) {',
+    '        if ($null -eq $s.Value) { continue }',
+    '        $st = $s.SensorType.ToString()',
+    '        $v = [double]$s.Value',
+    "        if ($st -eq 'Temperature' -and $v -gt 10 -and $v -lt 125) {",
+    '          $tVals += $v',
+    "          if ($s.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CCD') { $tPref += $v }",
+    "        } elseif ($st -eq 'Power' -and $v -gt 1 -and $v -lt 1500) {",
+    '          $pAll += $v',
+    "          if ($s.Name -match 'Package|PPT|CPU Total') { $pPkg += $v }",
     '        }',
     '      }',
     '    }',
     '    $comp.Close()',
-    '    $pick = if ($prefVals.Count -gt 0) { $prefVals } else { $vals }',
-    '    if ($pick.Count -gt 0) { $temp = ($pick | Measure-Object -Maximum).Maximum }',
+    '    if ($null -eq $temp) {',
+    '      $pickT = if ($tPref.Count -gt 0) { $tPref } else { $tVals }',
+    '      if ($pickT.Count -gt 0) { $temp = ($pickT | Measure-Object -Maximum).Maximum }',
+    '    }',
+    '    if ($null -eq $pwr) {',
+    '      if ($pPkg.Count -gt 0) { $pwr = ($pPkg | Measure-Object -Sum).Sum }',
+    '      elseif ($pAll.Count -gt 0) { $pwr = ($pAll | Measure-Object -Maximum).Maximum }',
+    '    }',
     '  } catch {}',
     '}',
     'if ($null -eq $temp) {',
@@ -298,13 +347,88 @@ export async function readCpuTemperature({ workDir = '', serverUrl = '', token =
     '    if ($c.Count -gt 0) { $temp = ($c | Measure-Object -Maximum).Maximum }',
     '  }',
     '}',
-    'if ($null -ne $temp) { [math]::Round([double]$temp, 1) }',
+    '$tOut = if ($null -ne $temp) { [math]::Round([double]$temp, 1) } else { "" }',
+    '$pOut = if ($null -ne $pwr) { [math]::Round([double]$pwr, 1) } else { "" }',
+    'Write-Output "$tOut|$pOut"',
   ].join('\n');
 
   const res = await runPowerShell(ps, { timeout: 10_000 });
-  const val = res.ok ? num(String(res.stdout || '').trim().split(/\r?\n/).pop()) : null;
-  const clean = val !== null && val > 10 && val < 125 ? round(val, 1) : null;
-  cpuTempCache = { at: now(), value: clean };
+  let temp = null;
+  let power = null;
+  if (res.ok && res.stdout) {
+    const line = String(res.stdout).trim().split(/\r?\n/).pop() || '';
+    const [ts, psVal] = line.split('|');
+    const tv = num(ts);
+    const pv = num(psVal);
+    if (tv !== null && tv > 10 && tv < 125) temp = round(tv, 1);
+    if (pv !== null && pv > 1 && pv < 1500) power = round(pv, 1);
+  }
+  const out = { temp, power };
+  cpuSensorCache = { at: now(), value: out };
+  return out;
+}
+
+/** 兼容旧调用：只取 CPU 温度 */
+export async function readCpuTemperature(opts = {}) {
+  const s = await readCpuSensors(opts);
+  return s.temp;
+}
+
+/** 服务器平台 IPMI/BMC 整机输入功耗读取（W，带 15 秒缓存；家用机不执行直接返回 null） */
+export async function readIpmiPower({ isServer = false, workDir = '' } = {}) {
+  if (!isServer) return null;
+  if (now() - ipmiPowerCache.at < 15_000) return ipmiPowerCache.value;
+  let watts = null;
+
+  const parseIpmiOutput = (text) => {
+    const s = String(text || '');
+    const m1 = s.match(/Instantaneous power reading:\s*([\d.]+)\s*Watts/i);
+    if (m1) return num(m1[1]);
+    for (const line of s.split(/\r?\n/)) {
+      if (!/pwr|power|watt/i.test(line)) continue;
+      if (/peak|min|max|avg|cap|limit|threshold/i.test(line)) continue;
+      const m = line.match(/\|\s*([\d.]+)\s*Watts/i);
+      if (m) {
+        const v = num(m[1]);
+        if (v !== null && v >= 20 && v <= 5000) return v;
+      }
+    }
+    return null;
+  };
+
+  try {
+    if (process.platform === 'linux') {
+      const r1 = await runFile('ipmitool', ['dcmi', 'power', 'reading'], { timeout: 5000 });
+      if (r1.ok) watts = parseIpmiOutput(r1.stdout);
+      if (watts === null) {
+        const r2 = await runFile('ipmitool', ['sdr', 'type', 'Current'], { timeout: 5000 });
+        if (r2.ok) watts = parseIpmiOutput(r2.stdout);
+      }
+    } else if (process.platform === 'win32') {
+      const candidates = [
+        workDir ? path.join(workDir, 'tools', 'ipmitool', 'ipmitool.exe') : '',
+        'C:\\Program Files\\ipmitool\\ipmitool.exe',
+        'ipmitool.exe',
+      ].filter(Boolean);
+      for (const bin of candidates) {
+        if (bin.includes('\\') && !fs.existsSync(bin)) continue;
+        const r1 = await runFile(bin, ['dcmi', 'power', 'reading'], { timeout: 5000 });
+        if (r1.ok) { watts = parseIpmiOutput(r1.stdout); if (watts !== null) break; }
+      }
+      if (watts === null) {
+        // 兜底：部分 Windows Server BMC 驱动会暴露 Win32_PowerMeter（单位 mW）
+        const pm = await runPowerShell(
+          "(Get-CimInstance -Namespace root\\cimv2\\power -ClassName Win32_PowerMeter -ErrorAction SilentlyContinue | Measure-Object -Property CurrentReading -Sum).Sum",
+          { timeout: 6000 },
+        );
+        const mw = pm.ok ? num(String(pm.stdout || '').trim().split(/\r?\n/).pop()) : null;
+        if (mw !== null && mw >= 20_000 && mw <= 5_000_000) watts = round(mw / 1000, 1);
+      }
+    }
+  } catch { /* ignore */ }
+
+  const clean = watts !== null && watts >= 20 && watts <= 5000 ? round(watts, 1) : null;
+  ipmiPowerCache = { at: now(), value: clean };
   return clean;
 }
 

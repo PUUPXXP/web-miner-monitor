@@ -9,7 +9,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { num, now, sleep, sha256 } from '../shared/util.js';
-import { probeGpus, applyOc, readCpuTemperature } from './gpu.js';
+import { probeGpus, applyOc, readCpuSensors, readIpmiPower, isServerPlatform } from './gpu.js';
 import { collectSystem as collectSystemWin } from './sys.js';
 import { collectSystem as collectSystemLinux } from './sys-linux.js';
 import { MinerRunner, detectProcesses } from './miner.js';
@@ -933,9 +933,13 @@ async function buildStats() {
 
   const tempMax = gpu.gpus.map((g) => num(g.temp)).filter((v) => v !== null);
   const highestGpuTemp = tempMax.length ? Math.max(...tempMax) : null;
-  const cpuTemp = await readCpuTemperature({
-    workDir: config.workDir, serverUrl: config.serverUrl, token: state.token, log: logger,
-  }).catch(() => null);
+  const isServer = isServerPlatform(sys.cpu, sys.os);
+  const [cpuSensors, ipmiPower] = await Promise.all([
+    readCpuSensors({ workDir: config.workDir, serverUrl: config.serverUrl, token: state.token, log: logger }).catch(() => ({ temp: null, power: null })),
+    readIpmiPower({ isServer, workDir: config.workDir }).catch(() => null),
+  ]);
+  const cpuTemp = cpuSensors?.temp ?? null;
+  const cpuPower = cpuSensors?.power ?? null;
 
   // 看门狗：解耦主/副槽位，严格按挖矿币种与设备类型（CPU 90°C / GPU 92°C）绑定对应温度
   const primaryDev = minerDeviceType(profile);
@@ -1024,7 +1028,7 @@ async function buildStats() {
     type: 'stats',
     seq: ++ctx.seq,
     agent: { version: VERSION, hostname: os.hostname(), osImage: osDescription() },
-    system: { ...sys, cpuTemp, osImage: osDescription() },
+    system: { ...sys, cpuTemp, cpuPower, ipmiPower, isServer, osImage: osDescription() },
     gpus: gpu.gpus,
     gpuError: ctx.gpuError,
     miner,

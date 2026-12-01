@@ -77,7 +77,7 @@ export function RigPage(root, { params }) {
           h('div', { class: 'flex', style: { gap: '18px', marginTop: '12px', flexWrap: 'wrap' } },
             miniStat('算力', fmtHash(rig.total_hashrate || 0)),
             rig.secondary_flight_sheet_id && rig.secondary_coin ? miniStat(`副算力 · ${rig.secondary_coin}`, fmtHash(rig.secondary_hashrate || 0)) : null,
-            miniStat('功耗', fmtPower(rig.power_w)),
+            powerStat(rig),
             miniStat('最高温度', fmtTemp(rig.temp_max), tempClass(rig.temp_max)),
             miniStat('GPU', String(rig.gpu_count || 0)),
             miniStat('接受 / 拒绝', `${fmtNum(rig.accepted, 0)} / ${fmtNum(rig.rejected, 0)}`),
@@ -92,11 +92,28 @@ export function RigPage(root, { params }) {
     );
   }
 
-  function miniStat(label, value, cls = '') {
-    return h('div', { class: 'flex-col', style: { gap: '0' } },
+  function miniStat(label, value, cls = '', title = '') {
+    return h('div', { class: 'flex-col', style: { gap: '0' }, title: title || undefined },
       h('span', { style: { fontSize: '11px', color: 'var(--text-3)' } }, label),
       h('span', { class: `mono ${cls}`, style: { fontSize: '15px', fontWeight: '600' } }, value),
     );
+  }
+
+  function powerStat(rig) {
+    const pb = (rig.live || detail?.rig?.live)?.powerBreakdown;
+    let label = '功耗';
+    let tip = '';
+    if (pb?.source === 'ipmi') {
+      label = '功耗 · IPMI';
+      tip = `服务器 IPMI 整机真测 ${pb.ipmi}W`;
+    } else if (pb) {
+      const parts = [];
+      if (pb.gpu != null) parts.push(`GPU ${Math.round(pb.gpu)}W`);
+      if (pb.cpu != null) parts.push(`CPU ${Math.round(pb.cpu)}W`);
+      if (pb.base) parts.push(`平台 ${Math.round(pb.base)}W`);
+      tip = parts.length ? `整机估算：${parts.join(' + ')}` : '';
+    }
+    return miniStat(label, fmtPower(rig.power_w), '', tip);
   }
 
   // ───────── 监控 ─────────
@@ -212,6 +229,7 @@ export function RigPage(root, { params }) {
     const coreLabel = phys && threads ? `${phys} 核 / ${threads} 线程` : (threads ? `${threads} 线程` : '—');
     const cpuLoad = sys.cpuLoad != null ? Number(sys.cpuLoad) : null;
     const cpuTemp = sys.cpuTemp != null ? Number(sys.cpuTemp) : null;
+    const cpuPower = sys.cpuPower != null ? Number(sys.cpuPower) : null;
     const memTotalMb = sys.memTotalMb != null ? Number(sys.memTotalMb) : null;
     const memUsedMb = sys.memUsedMb != null ? Number(sys.memUsedMb) : null;
     const memPct = sys.memPercent != null
@@ -222,7 +240,7 @@ export function RigPage(root, { params }) {
     return h('div', { class: 'card' },
       h('div', { class: 'flex-between' },
         h('div', { style: { fontWeight: '650' } }, 'CPU 0'),
-        h('span', { class: 'badge badge-muted' }, vendor),
+        h('span', { class: 'badge badge-muted' }, sys.isServer ? `${vendor} · 服务器` : vendor),
       ),
       h('div', { class: 'dim ellipsis', style: { fontSize: '12px', marginTop: '2px' }, title: model }, model),
       h('div', { class: 'flex', style: { alignItems: 'baseline', gap: '6px', margin: '10px 0 4px' } },
@@ -233,6 +251,7 @@ export function RigPage(root, { params }) {
       ),
       h('div', { class: 'flex', style: { gap: '14px', flexWrap: 'wrap', marginTop: '8px', fontSize: '12.5px' } },
         h('span', { class: tempClass(cpuTemp) }, `🌡 ${cpuTemp != null ? Math.round(cpuTemp) + '°C' : '—'}`),
+        h('span', {}, `⚡ ${cpuPower != null ? Math.round(cpuPower) + 'W' : '—'}`),
         h('span', {}, `📈 ${cpuLoad != null ? Math.round(cpuLoad) + '%' : '—'}`),
         h('span', {}, `🧠 ${memPct != null ? Math.round(memPct) + '%' : '—'}`),
       ),
@@ -348,13 +367,16 @@ export function RigPage(root, { params }) {
     form.appendChild(h('div', { class: 'card-title' }, '矿机设置'));
     const name = input('名称', rig.name);
     const group = input('分组', rig.group_name || '默认分组');
+    const basePowerInput = h('input', { class: 'input', type: 'number', min: '0', max: '2000', placeholder: '留空沿用全局默认（通常 50W）', value: rig.base_power_w != null ? String(rig.base_power_w) : '' });
     const note = textarea('备注', rig.note || '');
     const enabled = checkbox('启用自动挖矿', rig.enabled);
     const maintenance = checkbox('维护模式（停止矿工并暂停告警）', rig.maintenance);
     const sheetSel = h('select', { class: 'select' }, h('option', { value: '' }, '不分配飞行表'));
     const secSheetSel = h('select', { class: 'select' }, h('option', { value: '' }, '不启用双挖（单挖）'));
     form.append(
-      field('矿机名称', name), field('分组', group), field('备注', note),
+      field('矿机名称', name), field('分组', group),
+      field('平台基础功耗偏移 (W)', basePowerInput, '无 IPMI 读数时按「GPU + CPU + 本偏移量」估算整机功耗；留空沿用系统全局设置'),
+      field('备注', note),
       field('飞行表', sheetSel, '分配后采集端会自动应用对应矿工与矿池配置'),
       field('副飞行表（双挖，可选）', secSheetSel, '配置后采集端同时运行第二个矿工，例如 GPU 挖 PRL + CPU 挖 XMR'),
       h('div', { class: 'flex', style: { gap: '18px', margin: '6px 0 16px' } }, labelWrap(enabled[0], enabled[1]), labelWrap(maintenance[0], maintenance[1])),
@@ -363,8 +385,10 @@ export function RigPage(root, { params }) {
           class: 'btn btn-primary',
           onclick: async () => {
             try {
+              const bpRaw = basePowerInput.value.trim();
               await api.updateRig(rig.id, {
                 name: name[1].value.trim(), group: group[1].value.trim(), note: note[1].value,
+                basePowerW: bpRaw === '' ? null : Number(bpRaw),
                 enabled: enabled[0].checked, maintenance: maintenance[0].checked,
                 flightSheetId: sheetSel.value || null,
                 secondaryFlightSheetId: secSheetSel.value || null,

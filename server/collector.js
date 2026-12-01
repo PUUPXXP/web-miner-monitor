@@ -237,7 +237,26 @@ export class Collector {
       }
     }
     const totalHash = data.miner?.hashrate ?? sum(gpus.map((g) => g.hashrate));
-    const power = sum(gpus.map((g) => g.power));
+    const gpuPower = sum(gpus.map((g) => g.power));
+    const cpuPower = num(data.system?.cpuPower);
+    const ipmiPower = num(data.system?.ipmiPower);
+    const globalBase = num(this.db.setting('basePowerW'));
+    const cfgBase = rig.base_power_w !== null && rig.base_power_w !== undefined ? num(rig.base_power_w) : (globalBase ?? 50);
+    let power = null;
+    let powerBreakdown = null;
+    if (ipmiPower !== null && ipmiPower > 0) {
+      // 服务器 IPMI/BMC 整机电源真测（已包含 GPU + CPU + 主板风扇，不重复叠加基础功耗）
+      power = round(ipmiPower, 1);
+      powerBreakdown = { source: 'ipmi', total: power, ipmi: power, gpu: gpuPower, cpu: cpuPower, base: 0 };
+    } else {
+      const hasAny = (gpuPower ?? 0) > 0 || (cpuPower ?? 0) > 0;
+      const effBase = hasAny ? Math.max(0, cfgBase ?? 0) : 0;
+      power = hasAny ? round((gpuPower ?? 0) + (cpuPower ?? 0) + effBase, 1) : null;
+      powerBreakdown = {
+        source: cpuPower !== null && cpuPower > 0 ? 'gpu+cpu+base' : 'gpu+base',
+        total: power, ipmi: null, gpu: gpuPower, cpu: cpuPower, base: effBase,
+      };
+    }
     const tempMax = maxOrNull(gpus.map((g) => g.temp));
     const fanMax = maxOrNull(gpus.map((g) => g.fan));
 
@@ -266,6 +285,7 @@ export class Collector {
       ts,
       totalHashrate: totalHash,
       power,
+      powerBreakdown,
       tempMax,
       fanMax,
       accepted,
@@ -389,6 +409,7 @@ export class Collector {
         secondaryLogs: live.secondaryLogs || [],
         watchdog: live.watchdog,
         logs: live.logs,
+        powerBreakdown: live.powerBreakdown || null,
         hashrateHistory: live.hashrateHistory,
         ts: live.ts,
         uptimeSec: live.system?.uptimeSec ?? null,
@@ -460,6 +481,9 @@ function sanitizeStats(msg) {
       cpuPhysicalCores: num(msg.system?.cpuPhysicalCores),
       cpuLoad: num(msg.system?.cpuLoad),
       cpuTemp: num(msg.system?.cpuTemp),
+      cpuPower: num(msg.system?.cpuPower),
+      ipmiPower: num(msg.system?.ipmiPower),
+      isServer: Boolean(msg.system?.isServer),
       memTotalMb: num(msg.system?.memTotalMb),
       memUsedMb: num(msg.system?.memUsedMb),
       memPercent: num(msg.system?.memPercent),

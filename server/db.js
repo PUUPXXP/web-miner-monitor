@@ -237,6 +237,8 @@ export class DB {
       ['secondary_hashrate', 'REAL'], ['secondary_miner_name', 'TEXT'],
       ['secondary_miner_state', 'TEXT'], ['secondary_pool_url', 'TEXT'],
       ['secondary_accepted', 'INTEGER NOT NULL DEFAULT 0'], ['secondary_rejected', 'INTEGER NOT NULL DEFAULT 0'],
+      // 整机功耗估算：单机平台基础功耗偏移量（W），NULL 表示沿用全局默认
+      ['base_power_w', 'REAL'],
     ];
     const cmdCols = this.db.prepare('PRAGMA table_info(commands)').all().map((c) => c.name);
     if (!cmdCols.includes('claimed_at')) this.db.exec('ALTER TABLE commands ADD COLUMN claimed_at INTEGER');
@@ -362,6 +364,7 @@ export class DB {
       'miner_versions', 'update_state', 'os_image_version',
       'secondary_flight_sheet_id', 'secondary_coin', 'secondary_hashrate', 'secondary_miner_name',
       'secondary_miner_state', 'secondary_pool_url', 'secondary_accepted', 'secondary_rejected',
+      'base_power_w',
     ];
     const sets = [];
     const vals = [];

@@ -187,6 +187,14 @@ export function createApi(ctx) {
     if (body.note !== undefined) patch.note = String(body.note).slice(0, 500);
     if (body.enabled !== undefined) patch.enabled = body.enabled ? 1 : 0;
     if (body.maintenance !== undefined) patch.maintenance = body.maintenance ? 1 : 0;
+    if (body.basePowerW !== undefined) {
+      if (body.basePowerW === null || body.basePowerW === '') patch.base_power_w = null;
+      else {
+        const bw = num(body.basePowerW);
+        if (bw === null || bw < 0 || bw > 2000) return sendError(res, 400, '平台基础功耗偏移量应为 0~2000 W');
+        patch.base_power_w = round(bw, 1);
+      }
+    }
     if (body.flightSheetId !== undefined) {
       if (body.flightSheetId && !db.getFlightSheet(body.flightSheetId)) return sendError(res, 400, '飞行表不存在');
       patch.flight_sheet_id = body.flightSheetId || null;
@@ -1311,6 +1319,7 @@ function defaultSettings() {
     heartbeatSec: 5,
     offlineAfterSec: 45,
     retentionDays: 30,
+    basePowerW: 50,
     coinGecko: true,
     customCoins: [],
     notifications: {

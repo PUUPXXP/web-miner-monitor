@@ -11,6 +11,16 @@
 > - MinerOS 镜像构建：[os/CHANGELOG.md](os/CHANGELOG.md)
 > - 服务器部署配置：[deploy/CHANGELOG.md](deploy/CHANGELOG.md)
 
+## v1.4.4 (2026-12-01)
+
+### 新增
+- **CPU 封装功耗采集 + 服务器/家用机分级整机功耗检测**（`agent/gpu.js`、`agent/agent.js`、`server/db.js`、`server/collector.js`、`server/api.js`、`web/js/pages/rig.js`、`web/js/pages/settings.js`）：
+  - 采集端在同一次传感器轮询中同步读取 **CPU 封装功耗（W）**（Windows 复用 `LibreHardwareMonitorLib.dll` / LHM WMI，Linux 读 RAPL `energy_uj`）。
+  - 自动识别服务器平台（EPYC / Xeon / `/dev/ipmi0`）：服务器优先读取 **IPMI / BMC 整机电源真测功率**（`ipmitool dcmi power reading` / `Win32_PowerMeter`）；普通家用机或无 IPMI 时自动按 **`GPU 功耗 + CPU 功耗 + 平台基础功耗偏移量`** 汇总整机功耗。
+  - 新增可自定义的 **平台基础功耗偏移量**：系统「设置」页可配置全局默认值（默认 `50W`），每台矿机「设置」页可单独覆盖单机偏移量；矿机详情页 `CPU 0` 卡片新增 `⚡ xxxW` 功耗显示，顶部功耗悬停显示来源与拆解。
+
+---
+
 ## v1.4.3 (2026-12-01)
 
 ### 新增与修复
