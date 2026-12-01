@@ -120,7 +120,7 @@ export function serveStatic(rootDir, urlPath, req, res) {
   res.writeHead(200, {
     'content-type': MIME[ext] || 'application/octet-stream',
     'content-length': stat.size,
-    'cache-control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+    'cache-control': ['.html', '.js', '.mjs', '.css'].includes(ext) ? 'no-cache' : 'public, max-age=3600',
     etag,
     'x-content-type-options': 'nosniff',
   });

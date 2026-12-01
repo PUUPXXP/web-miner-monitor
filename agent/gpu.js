@@ -172,7 +172,7 @@ async function ensureLhmDll({ workDir, serverUrl, token, log }) {
   const lhmDir = path.join(workDir, 'tools', 'lhm');
   const dllPath = path.join(lhmDir, 'LibreHardwareMonitorLib.dll');
   if (fs.existsSync(dllPath)) return dllPath;
-  if (lhmBootstrapState.inflight || now() - lhmBootstrapState.lastTryAt < 10 * 60_000) return null;
+  if (lhmBootstrapState.inflight || now() - lhmBootstrapState.lastTryAt < 60_000) return null;
 
   lhmBootstrapState.inflight = true;
   lhmBootstrapState.lastTryAt = now();
@@ -180,7 +180,7 @@ async function ensureLhmDll({ workDir, serverUrl, token, log }) {
     const base = String(serverUrl).replace(/\/+$/, '');
     const headers = { accept: 'application/json', 'user-agent': 'web-miner-monitor-agent' };
     if (token) headers['x-rig-token'] = token;
-    const metaRes = await fetch(`${base}/api/tools/lhm`, { headers, signal: AbortSignal.timeout(45_000) });
+    const metaRes = await fetch(`${base}/api/tools/lhm`, { headers, signal: AbortSignal.timeout(90_000) });
     if (!metaRes.ok) return null;
     const meta = await metaRes.json();
     if (!meta?.url) return null;

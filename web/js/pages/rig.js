@@ -109,19 +109,10 @@ export function RigPage(root, { params }) {
     const left = h('div', {});
     const right = h('div', { class: 'flex-col', style: { gap: '16px' } });
 
-    // CPU & 内存独立卡片（型号、物理核/线程数、CPU 温度/使用率、内存使用率）
-    left.appendChild(cpuCard(rig, sys, miner, live.secondaryMiner));
-
-    // GPU 卡
-    if (gpus.length) {
-      left.appendChild(h('div', { class: 'rig-grid', style: { gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))' } },
-        ...gpus.map(gpuCard)));
-    } else {
-      left.appendChild(h('div', { class: 'card' }, h('div', { class: 'empty', style: { padding: '30px' } },
-        h('h3', {}, '暂无 GPU 数据'),
-        h('p', {}, rig.online ? '采集端尚未上报 GPU（检查 nvidia-smi 是否可用）' : '矿机离线，等待采集端上线。'),
-      )));
-    }
+    // GPU 与 CPU 卡片并排放在同一网格中，保持完全一致的视觉风格
+    const hwCards = [...gpus.map(gpuCard), cpuCard(rig, sys, miner, live.secondaryMiner)];
+    left.appendChild(h('div', { class: 'rig-grid', style: { gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))' } },
+      ...hwCards));
 
     // 右侧：矿工信息
     right.appendChild(h('div', { class: 'card' },
@@ -227,36 +218,34 @@ export function RigPage(root, { params }) {
       ? Number(sys.memPercent)
       : (memTotalMb && memUsedMb != null ? Math.round((memUsedMb / memTotalMb) * 1000) / 10 : null);
     const cpuMiner = [miner, secMiner].find((m) => m && (String(m.minerId || '').toLowerCase() === 'xmrig' || /^rx\/|randomx/i.test(String(m.algo || ''))));
-    return h('div', { class: 'card mb-16' },
+    const hashParts = cpuMiner?.hashrate ? fmtHash(cpuMiner.hashrate).split(' ') : null;
+    return h('div', { class: 'card' },
       h('div', { class: 'flex-between' },
-        h('div', { style: { fontWeight: '650' } }, 'CPU / 内存'),
-        h('div', { class: 'flex', style: { gap: '6px' } },
-          h('span', { class: 'badge badge-muted' }, coreLabel),
-          h('span', { class: 'badge badge-info' }, vendor),
-        ),
+        h('div', { style: { fontWeight: '650' } }, 'CPU 0'),
+        h('span', { class: 'badge badge-muted' }, vendor),
       ),
-      h('div', { class: 'dim ellipsis', style: { fontSize: '12.5px', marginTop: '4px' }, title: model }, model),
-      h('div', { class: 'flex', style: { gap: '20px', flexWrap: 'wrap', marginTop: '12px', fontSize: '13.5px', alignItems: 'baseline' } },
-        h('span', { class: `mono ${tempClass(cpuTemp)}`, style: { fontWeight: '650' } }, `🌡 温度 ${cpuTemp != null ? Math.round(cpuTemp) + '°C' : '—'}`),
-        h('span', { class: 'mono', style: { fontWeight: '650' } }, `📈 CPU ${cpuLoad != null ? cpuLoad.toFixed(1) + '%' : '—'}`),
-        h('span', { class: 'mono', style: { fontWeight: '650' } }, `🧠 内存 ${memPct != null ? memPct.toFixed(1) + '%' : '—'}`),
-        cpuMiner?.hashrate ? h('span', { class: 'mono', style: { color: 'var(--accent)', fontWeight: '650' } }, `⛏ ${fmtHash(cpuMiner.hashrate)}`) : null,
+      h('div', { class: 'dim ellipsis', style: { fontSize: '12px', marginTop: '2px' }, title: model }, model),
+      h('div', { class: 'flex', style: { alignItems: 'baseline', gap: '6px', margin: '10px 0 4px' } },
+        h('span', { class: 'mono', style: { fontSize: '21px', fontWeight: '700' } },
+          hashParts ? hashParts[0] : (cpuLoad != null ? `${cpuLoad.toFixed(1)}` : '—')),
+        h('span', { class: 'dim', style: { fontSize: '11px' } },
+          hashParts ? (hashParts[1] || 'H/s') : '% 占用'),
       ),
-      h('div', { class: 'mt-10', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' } },
-        h('div', {},
-          h('div', { class: 'flex-between', style: { fontSize: '11.5px', color: 'var(--text-3)' } },
-            h('span', {}, 'CPU 使用率'),
-            h('span', { class: 'mono' }, cpuLoad != null ? `${cpuLoad.toFixed(1)}%` : '—'),
-          ),
-          h('div', { class: 'bar mt-6' }, h('i', { style: { width: `${Math.min(100, Math.max(0, cpuLoad || 0))}%` } })),
+      h('div', { class: 'flex', style: { gap: '14px', flexWrap: 'wrap', marginTop: '8px', fontSize: '12.5px' } },
+        h('span', { class: tempClass(cpuTemp) }, `🌡 ${cpuTemp != null ? Math.round(cpuTemp) + '°C' : '—'}`),
+        h('span', {}, `📈 ${cpuLoad != null ? Math.round(cpuLoad) + '%' : '—'}`),
+        h('span', {}, `🧠 ${memPct != null ? Math.round(memPct) + '%' : '—'}`),
+      ),
+      memTotalMb ? h('div', { class: 'mt-8' },
+        h('div', { class: 'flex-between', style: { fontSize: '11px', color: 'var(--text-3)' } },
+          h('span', {}, '内存'),
+          h('span', { class: 'mono' }, `${((memUsedMb || 0) / 1024).toFixed(1)} / ${(memTotalMb / 1024).toFixed(1)} GB (${memPct != null ? memPct.toFixed(0) : '—'}%)`),
         ),
-        h('div', {},
-          h('div', { class: 'flex-between', style: { fontSize: '11.5px', color: 'var(--text-3)' } },
-            h('span', {}, '内存使用率'),
-            h('span', { class: 'mono' }, memTotalMb ? `${((memUsedMb || 0) / 1024).toFixed(1)} / ${(memTotalMb / 1024).toFixed(1)} GB (${memPct != null ? memPct.toFixed(1) : '—'}%)` : '—'),
-          ),
-          h('div', { class: 'bar mt-6' }, h('i', { style: { width: `${Math.min(100, Math.max(0, memPct || 0))}%` } })),
-        ),
+        h('div', { class: 'bar mt-8' }, h('i', { style: { width: `${Math.min(100, Math.max(0, memPct || 0))}%` } })),
+      ) : null,
+      h('div', { class: 'flex', style: { gap: '12px', marginTop: '10px', fontSize: '11px', color: 'var(--text-3)', fontFamily: 'var(--mono)' } },
+        h('span', {}, coreLabel),
+        cpuLoad != null ? h('span', {}, `占用 ${cpuLoad.toFixed(1)}%`) : null,
       ),
     );
   }
