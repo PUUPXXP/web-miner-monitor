@@ -11,6 +11,16 @@
 > - MinerOS 镜像构建：[os/CHANGELOG.md](os/CHANGELOG.md)
 > - 服务器部署配置：[deploy/CHANGELOG.md](deploy/CHANGELOG.md)
 
+## v1.4.5 (2026-12-01)
+
+### 新增
+- **Windows 历史挖矿启动项与残留进程一键自动清理**（`agent/agent.js`、`shared/version.js`）：
+  - 采集端升级至 `v1.4.5` 首次启动时（接管矿工前）自动执行一次清理，并通过 `agent-state.json` 的 `legacyCleanupV1Done` 标记确保仅执行一次（也支持远程命令 `cleanup_legacy` 按需复跑）。
+  - **全量扫描 + 精准防误伤**：扫描所有用户及公共 Windows 开机启动文件夹（`Startup`）下的 `.bat/.cmd/.vbs/.lnk/.ps1`，读取脚本正文或快捷方式目标/参数，仅匹配包含挖矿内核/矿池关键词的项，并严格排除 `MinerMonitor` 自身组件。
+  - **隔离备份不硬删**：命中的启动项移入 `<workDir>\backup\legacy-startup\<timestamp>\`；同步禁用（不删除）非 `MinerMonitor*` 的旧版挖矿计划任务，并结束工作目录之外的残留挖矿进程，随后上报摘要至控制台「事件日志」。
+
+---
+
 ## v1.4.4 (2026-12-01)
 
 ### 新增

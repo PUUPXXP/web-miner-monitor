@@ -556,6 +556,11 @@ async function execCommand(cmd) {
         out.output = await enableWindowsSsh(cmd.payload?.pubKey || '');
         break;
       }
+      case 'cleanup_legacy': {
+        const r = await cleanupLegacyWindowsMiners({ force: true });
+        out.output = r.message || '历史挖矿启动项清理完成';
+        break;
+      }
       default:
         throw new Error(`未知命令: ${cmd.type}`);
     }
@@ -587,7 +592,147 @@ async function execCommand(cmd) {
   return out;
 }
 
-/** 自更新：下载采集端包，替换后由 systemd / 计划任务拉起 */
+/** Windows 一次性清理历史遗留的开机启动挖矿脚本、旧计划任务与残留进程（隔离备份不硬删） */
+async function cleanupLegacyWindowsMiners({ force = false } = {}) {
+  if (!IS_WINDOWS) return { skipped: true, message: '非 Windows 系统无需清理' };
+  if (!force && state.legacyCleanupV1Done) return { skipped: true, message: '已完成过历史启动项清理' };
+  try {
+    const { runCmd } = await import('./proc.js');
+    const psExe = fs.existsSync('C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe')
+      ? 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe'
+      : 'powershell.exe';
+    const workDirEsc = String(config.workDir || '').replace(/'/g, "''");
+    const minerPathEsc = String(config.minerPath || '').replace(/'/g, "''");
+    const ps = [
+      "$ErrorActionPreference = 'SilentlyContinue'",
+      `$workDir = '${workDirEsc}'`,
+      `$minerPath = '${minerPathEsc}'`,
+      `$agentPid = ${process.pid}`,
+      "$ts = Get-Date -Format 'yyyyMMdd-HHmmss'",
+      "$backupRoot = Join-Path $workDir 'backup\\legacy-startup'",
+      "$backupDir = Join-Path $backupRoot $ts",
+      "$usedBackup = ''",
+      "$kw = '(?i)(xmrig|peakminer|srbminer|bzminer|onezerominer|wildrig|gminer|teamredminer|lolminer|t-rex|nbminer|phoenixminer|rigel|stratum\\+|pearlhash|rx/0|--coin\\s+pearl|moneroocean|supportxmr|kryptex|herominers|f2pool|luckypool|hashvault|c3pool)'",
+      "$self = '(?i)(MinerMonitorAgent|ProgramData\\\\MinerMonitor|agent\\.js|minermon|legacy-startup)'",
+      "$moved = New-Object System.Collections.ArrayList",
+      "$disabledTasks = New-Object System.Collections.ArrayList",
+      "$killed = New-Object System.Collections.ArrayList",
+      "$dirs = @()",
+      "$commonStartup = 'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup'",
+      "if (Test-Path $commonStartup) { $dirs += @{ Tag = 'common'; Path = $commonStartup } }",
+      "Get-ChildItem 'C:\\Users' -Directory -ErrorAction SilentlyContinue | ForEach-Object {",
+      "  if ($_.Name -notin @('Public','Default','Default User','All Users')) {",
+      "    $p = Join-Path $_.FullName 'AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup'",
+      "    if (Test-Path $p) { $dirs += @{ Tag = ('user_' + $_.Name); Path = $p } }",
+      "  }",
+      "}",
+      "$wsh = $null",
+      "try { $wsh = New-Object -ComObject WScript.Shell } catch {}",
+      "foreach ($d in $dirs) {",
+      "  Get-ChildItem -LiteralPath $d.Path -File -ErrorAction SilentlyContinue | ForEach-Object {",
+      "    if ($_.Extension -notmatch '^\\.(bat|cmd|vbs|lnk|ps1)$') { return }",
+      "    $txt = $_.Name",
+      "    if ($_.Extension -ieq '.lnk') {",
+      "      if ($wsh) {",
+      "        try {",
+      "          $sc = $wsh.CreateShortcut($_.FullName)",
+      "          $txt = $txt + ' ' + $sc.TargetPath + ' ' + $sc.Arguments + ' ' + $sc.WorkingDirectory",
+      "        } catch {}",
+      "      }",
+      "    } else {",
+      "      try {",
+      "        $raw = Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue",
+      "        if ($raw) { if ($raw.Length -gt 32768) { $raw = $raw.Substring(0, 32768) }; $txt = $txt + ' ' + $raw }",
+      "      } catch {}",
+      "    }",
+      "    if (($txt -match $kw) -and ($txt -notmatch $self)) {",
+      "      if (-not (Test-Path $backupDir)) { New-Item -ItemType Directory -Force -Path $backupDir | Out-Null }",
+      "      $usedBackup = $backupDir",
+      "      $destName = $d.Tag + '__' + $_.Name",
+      "      $destPath = Join-Path $backupDir $destName",
+      "      $n = 1",
+      "      while (Test-Path $destPath) { $destPath = Join-Path $backupDir ($d.Tag + '__' + $n + '_' + $_.Name); $n++ }",
+      "      try {",
+      "        Move-Item -LiteralPath $_.FullName -Destination $destPath -Force -ErrorAction Stop",
+      "        [void]$moved.Add($d.Tag + '/' + $_.Name)",
+      "      } catch {}",
+      "    }",
+      "  }",
+      "}",
+      "Get-ScheduledTask -ErrorAction SilentlyContinue | ForEach-Object {",
+      "  if ($_.TaskName -match '^MinerMonitor') { return }",
+      "  if ($_.TaskPath -like '\\Microsoft\\*') { return }",
+      "  if ($_.State -eq 'Disabled') { return }",
+      "  $actText = ''",
+      "  foreach ($a in $_.Actions) { $actText += ' ' + $a.Execute + ' ' + $a.Arguments + ' ' + $a.WorkingDirectory }",
+      "  $all = $_.TaskName + ' ' + $actText",
+      "  if (($all -match $kw) -and ($all -notmatch $self)) {",
+      "    try {",
+      "      Disable-ScheduledTask -TaskName $_.TaskName -TaskPath $_.TaskPath -ErrorAction Stop | Out-Null",
+      "      [void]$disabledTasks.Add($_.TaskName)",
+      "    } catch {}",
+      "  }",
+      "}",
+      "$minerBins = @('xmrig.exe','peakminer.exe','srbminer-multi.exe','bzminer.exe','onezerominer.exe','wildrig.exe','teamredminer.exe','lolminer.exe','t-rex.exe','nbminer.exe','phoenixminer.exe','rigel.exe')",
+      "$normWork = if ($workDir) { $workDir.TrimEnd('\\').ToLower() } else { '' }",
+      "$normMiner = if ($minerPath) { $minerPath.TrimEnd('\\').ToLower() } else { '' }",
+      "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {",
+      "  if ($_.ProcessId -eq $PID -or $_.ProcessId -eq $agentPid -or $_.ParentProcessId -eq $agentPid) { return }",
+      "  $name = [string]$_.Name",
+      "  $exe = [string]$_.ExecutablePath",
+      "  $cmd = [string]$_.CommandLine",
+      "  $exeLow = $exe.ToLower()",
+      "  if ($normWork -and $exeLow.StartsWith($normWork)) { return }",
+      "  if ($normMiner -and $exeLow.StartsWith($normMiner)) { return }",
+      "  if (($exe -match $self) -or ($cmd -match $self)) { return }",
+      "  $isLegacyMiner = $minerBins -contains $name.ToLower()",
+      "  $isLegacyWrapper = ($name -match '^(?i)(cmd|powershell|wscript|cscript)\\.exe$') -and ($cmd -match $kw)",
+      "  if ($isLegacyMiner -or $isLegacyWrapper) {",
+      "    try {",
+      "      Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop",
+      "      [void]$killed.Add($name + '(PID ' + $_.ProcessId + ')')",
+      "    } catch {}",
+      "  }",
+      "}",
+      "$res = [ordered]@{ moved = @($moved); disabledTasks = @($disabledTasks); killed = @($killed); backupDir = $usedBackup }",
+      "$res | ConvertTo-Json -Compress -Depth 3",
+    ].join('\r\n');
+    const r = await runCmd(psExe, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], { timeout: 60_000 });
+    if (!r.ok) {
+      logger.warn(`历史挖矿启动项清理执行失败: ${(r.stderr || r.error || '').slice(0, 300)}`);
+      return { ok: false, message: `清理执行失败: ${(r.stderr || r.error || '').slice(0, 200)}` };
+    }
+    const lines = String(r.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+    const lastLine = lines[lines.length - 1] || '{}';
+    let parsed = {};
+    try { parsed = JSON.parse(lastLine); } catch { parsed = {}; }
+    const toArr = (v) => (Array.isArray(v) ? v.filter(Boolean) : (v ? [v] : []));
+    const moved = toArr(parsed.moved);
+    const disabledTasks = toArr(parsed.disabledTasks);
+    const killed = toArr(parsed.killed);
+    const backupDir = parsed.backupDir || '';
+
+    const parts = [];
+    if (moved.length) parts.push(`隔离启动项 ${moved.length} 个（${moved.join(', ')}）`);
+    if (disabledTasks.length) parts.push(`禁用旧计划任务 ${disabledTasks.length} 个（${disabledTasks.join(', ')}）`);
+    if (killed.length) parts.push(`结束残留进程 ${killed.length} 个（${killed.join(', ')}）`);
+    const summary = parts.length
+      ? `历史挖矿残留清理完成：${parts.join('；')}${backupDir ? `；备份目录：${backupDir}` : ''}`
+      : '历史挖矿残留扫描完成：未发现旧版挖矿启动项、计划任务或残留进程';
+
+    state.legacyCleanupV1Done = true;
+    state.legacyCleanupV1At = new Date().toISOString();
+    state.legacyCleanupV1Summary = summary;
+    saveState();
+    logger.info(summary);
+    api('POST', '/api/agent/event', { level: parts.length ? 'warn' : 'info', message: summary }).catch(() => {});
+    return { ok: true, moved, disabledTasks, killed, backupDir, message: summary };
+  } catch (e) {
+    logger.warn(`历史挖矿启动项清理异常: ${e.message}`);
+    return { ok: false, message: `清理异常: ${e.message}` };
+  }
+}
+
 /** 远程开启 Windows OpenSSH Server 并可选注入管理员公钥 */
 async function enableWindowsSsh(pubKey = '') {
   if (!IS_WINDOWS) return 'Linux/MinerOS 已内置 SSH 服务';
@@ -1179,6 +1324,10 @@ async function checkMode() {
       logger.error(`注册失败: ${e.message}。请确认服务器地址可访问，且控制台已开启「自动注册」。`);
       if (!hasFlag('--keep-trying')) process.exit(2);
     }
+  }
+  // Windows 升级至 v1.4.5 首次启动时，自动执行一次历史挖矿启动项/残留进程清理（隔离备份）
+  if (IS_WINDOWS && !hasFlag('--once')) {
+    await cleanupLegacyWindowsMiners();
   }
   // 先拉一次配置
   try {
