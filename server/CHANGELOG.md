@@ -3,6 +3,12 @@
 > **模块职责**：HTTP/WebSocket 监控中心后端，负责矿机注册与鉴权、采集端一键安装脚本动态打包、遥测与历史曲线存储（`node:sqlite`）、在线升级包与矿工中转缓存、MinerOS 镜像管理及多渠道告警。
 > **协作规范**：后续修改 `server/` 下任何文件时，请在此文件顶部追加记录，并在根目录 `../CHANGELOG.md` 同步摘要。
 
+## v1.4.3 (2026-12-01)
+
+- **`collector.js`**：`sanitizeStats()` 补齐透传 `system.cpuTemp`、`system.cpuPhysicalCores`、`system.memPercent`。
+- **`updates.js`、`api.js`**：新增 `ensureLhmPackage()` 与 `GET /api/tools/lhm`（加入 `RIG_TOKEN_PATHS`），为 Windows 采集端提供 `LibreHardwareMonitorLib.dll` 中转缓存以读取 EPYC/Ryzen/Intel CPU 温度。
+- **`app.js`**：内置默认飞行表看门狗限温更新为 XMR(CPU) `90°C`、PRL(GPU) `92°C`。
+
 ## v1.4.2 (2026-12-01)
 
 - **`bundle.js`（Windows 安装脚本国内镜像 + 防红字闪退重构）**：

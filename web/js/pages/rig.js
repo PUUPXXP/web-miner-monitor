@@ -109,6 +109,9 @@ export function RigPage(root, { params }) {
     const left = h('div', {});
     const right = h('div', { class: 'flex-col', style: { gap: '16px' } });
 
+    // CPU & 内存独立卡片（型号、物理核/线程数、CPU 温度/使用率、内存使用率）
+    left.appendChild(cpuCard(rig, sys, miner, live.secondaryMiner));
+
     // GPU 卡
     if (gpus.length) {
       left.appendChild(h('div', { class: 'rig-grid', style: { gridTemplateColumns: 'repeat(auto-fill, minmax(250px, 1fr))' } },
@@ -207,6 +210,54 @@ export function RigPage(root, { params }) {
     return h('div', { class: 'card', style: { gridColumn: '1 / -1' } },
       h('div', { class: 'card-title' }, title),
       h('div', { class: 'logview mt-8' }, ...lines.map((l) => h('div', { class: logClass(l) }, l))),
+    );
+  }
+
+  function cpuCard(rig, sys, miner, secMiner) {
+    const model = sys.cpu || rig.cpu_name || '未知 CPU';
+    const vendor = /amd|ryzen|epyc|threadripper/i.test(model) ? 'AMD' : /intel|xeon|core/i.test(model) ? 'Intel' : 'CPU';
+    const threads = sys.cpuCores != null ? Number(sys.cpuCores) : null;
+    const phys = sys.cpuPhysicalCores != null ? Number(sys.cpuPhysicalCores) : null;
+    const coreLabel = phys && threads ? `${phys} 核 / ${threads} 线程` : (threads ? `${threads} 线程` : '—');
+    const cpuLoad = sys.cpuLoad != null ? Number(sys.cpuLoad) : null;
+    const cpuTemp = sys.cpuTemp != null ? Number(sys.cpuTemp) : null;
+    const memTotalMb = sys.memTotalMb != null ? Number(sys.memTotalMb) : null;
+    const memUsedMb = sys.memUsedMb != null ? Number(sys.memUsedMb) : null;
+    const memPct = sys.memPercent != null
+      ? Number(sys.memPercent)
+      : (memTotalMb && memUsedMb != null ? Math.round((memUsedMb / memTotalMb) * 1000) / 10 : null);
+    const cpuMiner = [miner, secMiner].find((m) => m && (String(m.minerId || '').toLowerCase() === 'xmrig' || /^rx\/|randomx/i.test(String(m.algo || ''))));
+    return h('div', { class: 'card mb-16' },
+      h('div', { class: 'flex-between' },
+        h('div', { style: { fontWeight: '650' } }, 'CPU / 内存'),
+        h('div', { class: 'flex', style: { gap: '6px' } },
+          h('span', { class: 'badge badge-muted' }, coreLabel),
+          h('span', { class: 'badge badge-info' }, vendor),
+        ),
+      ),
+      h('div', { class: 'dim ellipsis', style: { fontSize: '12.5px', marginTop: '4px' }, title: model }, model),
+      h('div', { class: 'flex', style: { gap: '20px', flexWrap: 'wrap', marginTop: '12px', fontSize: '13.5px', alignItems: 'baseline' } },
+        h('span', { class: `mono ${tempClass(cpuTemp)}`, style: { fontWeight: '650' } }, `🌡 温度 ${cpuTemp != null ? Math.round(cpuTemp) + '°C' : '—'}`),
+        h('span', { class: 'mono', style: { fontWeight: '650' } }, `📈 CPU ${cpuLoad != null ? cpuLoad.toFixed(1) + '%' : '—'}`),
+        h('span', { class: 'mono', style: { fontWeight: '650' } }, `🧠 内存 ${memPct != null ? memPct.toFixed(1) + '%' : '—'}`),
+        cpuMiner?.hashrate ? h('span', { class: 'mono', style: { color: 'var(--accent)', fontWeight: '650' } }, `⛏ ${fmtHash(cpuMiner.hashrate)}`) : null,
+      ),
+      h('div', { class: 'mt-10', style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' } },
+        h('div', {},
+          h('div', { class: 'flex-between', style: { fontSize: '11.5px', color: 'var(--text-3)' } },
+            h('span', {}, 'CPU 使用率'),
+            h('span', { class: 'mono' }, cpuLoad != null ? `${cpuLoad.toFixed(1)}%` : '—'),
+          ),
+          h('div', { class: 'bar mt-6' }, h('i', { style: { width: `${Math.min(100, Math.max(0, cpuLoad || 0))}%` } })),
+        ),
+        h('div', {},
+          h('div', { class: 'flex-between', style: { fontSize: '11.5px', color: 'var(--text-3)' } },
+            h('span', {}, '内存使用率'),
+            h('span', { class: 'mono' }, memTotalMb ? `${((memUsedMb || 0) / 1024).toFixed(1)} / ${(memTotalMb / 1024).toFixed(1)} GB (${memPct != null ? memPct.toFixed(1) : '—'}%)` : '—'),
+          ),
+          h('div', { class: 'bar mt-6' }, h('i', { style: { width: `${Math.min(100, Math.max(0, memPct || 0))}%` } })),
+        ),
+      ),
     );
   }
 
@@ -486,7 +537,7 @@ function labelWrap(inputEl, label) {
   return h('label', { class: 'flex', style: { gap: '8px', cursor: 'pointer', fontSize: '13px' } }, inputEl, label);
 }
 function wdState(s) {
-  return { idle: '待机', ok: '正常监控', hot: '过热保护', restarting: '正在重启', blocked: '已暂停（重启过频）', disabled: '已禁用' }[s] || s || '—';
+  return { idle: '待机', ok: '正常监控', hot: '过热保护', cooling: '过热冷却中', restarting: '正在重启', blocked: '已暂停（重启过频）', disabled: '已禁用' }[s] || s || '—';
 }
 function logClass(line) {
   if (/\[error\]|error|fail|denied/i.test(line)) return 'error';

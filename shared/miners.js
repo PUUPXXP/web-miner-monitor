@@ -360,6 +360,31 @@ export function buildCommand(minerId, profile) {
   };
 }
 
+export const DEFAULT_GPU_MAX_TEMP_C = 92;
+export const DEFAULT_CPU_MAX_TEMP_C = 90;
+
+/**
+ * 根据挖矿币种、矿工与算法判定算力设备类型（'cpu' | 'gpu'），与主/副槽位无关。
+ */
+export function minerDeviceType(profile) {
+  if (!profile) return 'gpu';
+  const minerId = String(profile.miner || profile.minerId || '').toLowerCase();
+  const coin = String(profile.coin || '').toUpperCase();
+  const algo = String(profile.algo || '').toLowerCase();
+  if (minerId === 'xmrig') return 'cpu';
+  if (minerId === 'srbminer') {
+    if (coin === 'XMR' || /^rx\/|randomx/.test(algo)) return 'cpu';
+    return 'gpu';
+  }
+  if (['peakminer', 'onezerominer', 'wildrig', 'gminer', 'teamredminer'].includes(minerId)) return 'gpu';
+  if (minerId === 'bzminer') {
+    if (coin === 'XMR' || /^rx\/|randomx/.test(algo)) return 'cpu';
+    return 'gpu';
+  }
+  if (coin === 'XMR' || /^rx\/|randomx/.test(algo)) return 'cpu';
+  return 'gpu';
+}
+
 export function minerForCoin(coin) {
   return Object.values(MINERS).filter((m) => m.coins.includes(coin));
 }

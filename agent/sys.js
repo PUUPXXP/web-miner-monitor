@@ -5,12 +5,22 @@ import { runCmd } from './proc.js';
 
 let diskCache = { at: 0, value: null };
 let cpuNameCache = null;
+let physCoresCache = { done: false, value: null };
 
 export function cpuName() {
   if (cpuNameCache) return cpuNameCache;
   const cpus = os.cpus();
   cpuNameCache = cpus?.[0]?.model || '未知 CPU';
   return cpuNameCache;
+}
+
+export async function cpuPhysicalCores() {
+  if (physCoresCache.done) return physCoresCache.value;
+  const ps = '(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Measure-Object -Property NumberOfCores -Sum).Sum';
+  const r = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 8000 });
+  const n = r.ok ? num(String(r.stdout || '').trim().split(/\r?\n/).pop()) : null;
+  physCoresCache = { done: true, value: n && n > 0 ? Math.round(n) : null };
+  return physCoresCache.value;
 }
 
 export function primaryIp() {
@@ -77,12 +87,13 @@ export function cpuLoadPercent() {
 }
 
 export async function collectSystem() {
-  const disk = await diskInfo();
+  const [disk, physCores] = await Promise.all([diskInfo(), cpuPhysicalCores()]);
   return {
     hostname: os.hostname(),
     os: `Windows ${os.release()} (${process.arch})`,
     cpu: cpuName(),
     cpuCores: os.cpus().length,
+    cpuPhysicalCores: physCores,
     cpuLoad: cpuLoadPercent(),
     memTotalMb: round(os.totalmem() / 1048576, 0),
     memUsedMb: round((os.totalmem() - os.freemem()) / 1048576, 0),

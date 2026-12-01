@@ -101,7 +101,7 @@ function seedDefaults() {
       apiPort: 3333,
       extraArgs: '',
       oc: { powerLimitW: null, coreClockOffset: null, memClockOffset: null, fanSpeed: null },
-      watchdog: { enabled: true, maxTempC: 85, minHashratePercent: 60, crashRestart: true, restartDelaySec: 10 },
+      watchdog: { enabled: true, maxTempC: 90, minHashratePercent: 60, crashRestart: true, restartDelaySec: 10 },
       autoStart: true,
     },
   });
@@ -120,7 +120,7 @@ function seedDefaults() {
       apiPort: 4068,
       extraArgs: '--keepalive',
       oc: { powerLimitW: null, coreClockOffset: null, memClockOffset: null, fanSpeed: null },
-      watchdog: { enabled: true, maxTempC: 82, minHashratePercent: 60, crashRestart: true, restartDelaySec: 10 },
+      watchdog: { enabled: true, maxTempC: 92, minHashratePercent: 60, crashRestart: true, restartDelaySec: 10 },
       autoStart: true,
     },
   });

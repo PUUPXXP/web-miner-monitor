@@ -11,6 +11,19 @@
 > - MinerOS 镜像构建：[os/CHANGELOG.md](os/CHANGELOG.md)
 > - 服务器部署配置：[deploy/CHANGELOG.md](deploy/CHANGELOG.md)
 
+## v1.4.3 (2026-12-01)
+
+### 新增与修复
+- **看门狗温控解耦槽位，改为按币种 + 算力设备类型独立限温**（`shared/miners.js`、`agent/watchdog.js`、`agent/agent.js`、`server/app.js`、`web/js/pages/flight-sheets.js`）：
+  - 新增 `minerDeviceType(profile)`，依据挖矿币种/矿工/算法自动区分 CPU 与 GPU 挖矿，不再按主/副槽位硬绑定温度。
+  - 默认限温阈值调整为 **GPU 92°C**、**CPU 90°C**；双挖场景下 CPU 矿工（如 XMRig）只受 CPU 温度保护，GPU 矿工（如 PeakMiner）只受 GPU 温度保护，彻底解决主槽位 XMR 被副槽位 GPU 高温误停锁死的问题。
+- **矿机详情页新增 CPU / 内存监控卡片与 Windows 全平台 CPU 测温**（`agent/gpu.js`、`agent/sys.js`、`agent/sys-linux.js`、`server/collector.js`、`server/updates.js`、`server/api.js`、`web/js/pages/rig.js`）：
+  - 采集端补充物理核心数（`cpuPhysicalCores`）与内存使用率（`memPercent`）；服务端 `collector.js` 透传 `cpuTemp`、`cpuPhysicalCores`、`memPercent`。
+  - Windows 端实现三级 CPU 温度采集：优先读已有 LibreHardwareMonitor/OpenHardwareMonitor WMI → 自动经服务端 `/api/tools/lhm` 中转缓存轻量 `LibreHardwareMonitorLib.dll` 读硬件传感器（覆盖 AMD EPYC/Ryzen 与 Intel）→ 原生 ACPI WMI 兜底。
+  - 矿机详情页在 GPU 卡片上方新增「CPU / 内存」卡片，展示 CPU 型号、物理核/逻辑线程数、CPU 温度、CPU 使用率进度条、内存使用率与已用/总容量进度条及 CPU 挖矿算力。
+
+---
+
 ## v1.4.2 (2026-12-01)
 
 ### 修复与优化

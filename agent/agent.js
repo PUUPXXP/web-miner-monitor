@@ -17,7 +17,7 @@ import { Watchdog } from './watchdog.js';
 import { Updater } from './updater.js';
 import { loadPlatform, IS_LINUX, IS_WINDOWS } from './platform.js';
 import { AGENT_VERSION } from '../shared/version.js';
-import { MINERS } from '../shared/miners.js';
+import { MINERS, minerDeviceType } from '../shared/miners.js';
 
 const VERSION = AGENT_VERSION;
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -932,27 +932,36 @@ async function buildStats() {
   const secHash = num(secStats.hashrate) ?? null;
 
   const tempMax = gpu.gpus.map((g) => num(g.temp)).filter((v) => v !== null);
-  const highestTemp = tempMax.length ? Math.max(...tempMax) : null;
+  const highestGpuTemp = tempMax.length ? Math.max(...tempMax) : null;
+  const cpuTemp = await readCpuTemperature({
+    workDir: config.workDir, serverUrl: config.serverUrl, token: state.token, log: logger,
+  }).catch(() => null);
 
-  // 看门狗：主矿工按 GPU 温度保护；副矿工（多为 CPU）不受 GPU 过热影响；人工 stop 的槽位不自动拉起
+  // 看门狗：解耦主/副槽位，严格按挖矿币种与设备类型（CPU 90°C / GPU 92°C）绑定对应温度
+  const primaryDev = minerDeviceType(profile);
+  const secDev = minerDeviceType(secProfile);
   const [wdResult, secWdResult] = await Promise.all([
     watchdog.check({
       profile,
       minerState,
       stats: { hashrate: hash },
-      tempMax: highestTemp,
+      tempMax: primaryDev === 'cpu' ? cpuTemp : highestGpuTemp,
+      deviceType: primaryDev,
       enabled: !!(ctx.config?.enabled && !ctx.config?.maintenance && profile && !ctx.manualStoppedSlots.has('primary')),
     }),
     secondaryWatchdog.check({
       profile: secProfile,
       minerState: secMinerState,
       stats: { hashrate: secHash },
-      tempMax: null,
+      tempMax: secDev === 'cpu' ? cpuTemp : highestGpuTemp,
+      deviceType: secDev,
       enabled: !!(secProfile && ctx.config?.enabled && !ctx.config?.maintenance && !ctx.manualStoppedSlots.has('secondary')),
     }),
   ]);
-  if (wdResult.action === 'stopped-hot') {
-    try { await api('POST', '/api/agent/event', { level: 'warn', message: `过热保护：${wdResult.detail}` }); } catch { /* ignore */ }
+  for (const r of [wdResult, secWdResult]) {
+    if (r.action === 'stopped-hot') {
+      try { await api('POST', '/api/agent/event', { level: 'warn', message: `过热保护：${r.detail}` }); } catch { /* ignore */ }
+    }
   }
 
   const shouldRun = !!(ctx.config?.enabled && !ctx.config?.maintenance && profile);
@@ -1015,7 +1024,7 @@ async function buildStats() {
     type: 'stats',
     seq: ++ctx.seq,
     agent: { version: VERSION, hostname: os.hostname(), osImage: osDescription() },
-    system: { ...sys, cpuTemp: await readCpuTemperature().catch(() => null), osImage: osDescription() },
+    system: { ...sys, cpuTemp, osImage: osDescription() },
     gpus: gpu.gpus,
     gpuError: ctx.gpuError,
     miner,

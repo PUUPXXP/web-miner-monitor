@@ -110,7 +110,7 @@ export function FlightSheetsPage(root, props = {}) {
       apiPort: miners[0]?.apiPort || (coin === 'PRL' ? 4068 : 3333),
       extraArgs: '',
       oc: { powerLimitW: null, coreClockOffset: null, memClockOffset: null, fanSpeed: null },
-      watchdog: { enabled: true, maxTempC: 85, minHashratePercent: 60, crashRestart: true, restartDelaySec: 10 },
+      watchdog: { enabled: true, maxTempC: coin === 'XMR' ? 90 : 92, minHashratePercent: 60, crashRestart: true, restartDelaySec: 10 },
       autoStart: true,
     };
   }
@@ -161,7 +161,8 @@ export function FlightSheetsPage(root, props = {}) {
     form.appendChild(h('div', { class: 'card-title mb-8', style: { marginTop: '12px' } }, '看门狗 / 保护'));
     const wdEnabled = h('input', { type: 'checkbox', checked: state.cfg.watchdog?.enabled !== false, style: { width: '18px', height: '18px', accentColor: 'var(--accent)' } });
     const wdCrash = h('input', { type: 'checkbox', checked: state.cfg.watchdog?.crashRestart !== false, style: { width: '18px', height: '18px', accentColor: 'var(--accent)' } });
-    const wdTemp = h('input', { class: 'input', type: 'number', value: state.cfg.watchdog?.maxTempC ?? 85 });
+    const defaultMaxTemp = state.coin === 'XMR' ? 90 : 92;
+    const wdTemp = h('input', { class: 'input', type: 'number', value: state.cfg.watchdog?.maxTempC ?? defaultMaxTemp });
     const wdDrop = h('input', { class: 'input', type: 'number', value: state.cfg.watchdog?.minHashratePercent ?? 60 });
     const autoStart = h('input', { type: 'checkbox', checked: state.cfg.autoStart !== false, style: { width: '18px', height: '18px', accentColor: 'var(--accent)' } });
     form.appendChild(h('div', { class: 'grid-4' },
@@ -261,7 +262,7 @@ export function FlightSheetsPage(root, props = {}) {
           watchdog: {
             enabled: wdEnabled.checked,
             crashRestart: wdCrash.checked,
-            maxTempC: Number(wdTemp.value) || 85,
+            maxTempC: Number(wdTemp.value) || (coin.value === 'XMR' ? 90 : 92),
             minHashratePercent: Number(wdDrop.value) || 60,
             restartDelaySec: 10,
           },

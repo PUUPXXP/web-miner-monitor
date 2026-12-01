@@ -367,6 +367,53 @@ export class UpdateCenter {
     throw new Error(`服务端拉取矿工失败（${errors.slice(0, 4).join('; ')}）`);
   }
 
+  /** 服务端中转缓存轻量 LibreHardwareMonitor 包（供 Windows 采集端读 EPYC/Ryzen/Intel CPU 温度） */
+  async ensureLhmPackage() {
+    const id = 'lhm';
+    const plat = 'win32';
+    const hit = this.latest({ platform: plat }).find((it) => it.kind === 'system' && it.id === id);
+    if (hit) {
+      await this.ensureSha(hit);
+      return { cached: true, item: hit };
+    }
+    const key = `system|${id}|${plat}`;
+    if (this.inflight.has(key)) return this.inflight.get(key);
+    const task = (async () => {
+      const def = {
+        id: 'lhm',
+        version: '0.9.4',
+        github: { repo: 'LibreHardwareMonitor/LibreHardwareMonitor', winAsset: /LibreHardwareMonitor-net472\.zip$/i },
+        download: 'https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases/download/v0.9.4/LibreHardwareMonitor-net472.zip',
+      };
+      const rel = await this._resolveGithubRelease(def, plat);
+      const tmpFile = path.join(os.tmpdir(), `mm-lhm-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+      try {
+        const rawPathname = new URL(unwrapGithubUrl(rel.url)).pathname;
+        const originalName = path.basename(rawPathname) || `LibreHardwareMonitor-${rel.version}.zip`;
+        const expectedSha = rel.sha256 || (rel.checksumUrl ? await this._fetchOfficialSha256(rel.checksumUrl, originalName) : null);
+        const { usedMirror } = await this._downloadViaMirrors(rel.url, tmpFile, { expectedSha });
+        await this.saveUpload({
+          kind: 'system',
+          id,
+          version: rel.version,
+          platform: plat,
+          notes: `lhm-sensor-relay (${rel.source}${usedMirror ? ', mirror' : ', direct'})`,
+          file: tmpFile,
+          originalName,
+        });
+        const saved = this.find('system', id, rel.version, plat);
+        if (!saved) throw new Error('缓存 LHM 包后未找到记录');
+        await this.ensureSha(saved);
+        this.log?.info?.(`服务端已缓存 LibreHardwareMonitor v${rel.version}`);
+        return { cached: false, item: saved };
+      } finally {
+        try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+      }
+    })();
+    this.inflight.set(key, task);
+    try { return await task; } finally { this.inflight.delete(key); }
+  }
+
   /** 概览：各类升级包与已安装版本矩阵 */
   status({ rigs = [], agentVersion = null }) {
     const latest = this.latest();

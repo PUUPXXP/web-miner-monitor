@@ -16,6 +16,7 @@ const SYS_ROOT = () => process.env.MM_SYS_ROOT || '/sys';
 
 let diskCache = { at: 0, value: null };
 let cpuNameCache = null;
+let physCoresCache = undefined;
 let cpuPrev = null;
 
 export function cpuName() {
@@ -24,6 +25,21 @@ export function cpuName() {
   const m = text.match(/^model name\s*:\s*(.+)$/m);
   cpuNameCache = m ? m[1].trim() : 'Unknown CPU';
   return cpuNameCache;
+}
+
+export function cpuPhysicalCores() {
+  if (physCoresCache !== undefined) return physCoresCache;
+  const text = readFile(`${PROC_ROOT()}/cpuinfo`, '');
+  const pairs = new Set();
+  let physId = '0';
+  for (const line of text.split('\n')) {
+    const mp = line.match(/^physical id\s*:\s*(\d+)/);
+    if (mp) physId = mp[1];
+    const mc = line.match(/^core id\s*:\s*(\d+)/);
+    if (mc) pairs.add(`${physId}:${mc[1]}`);
+  }
+  physCoresCache = pairs.size > 0 ? pairs.size : null;
+  return physCoresCache;
 }
 
 /** 用 /proc/stat 两次采样计算 CPU 使用率 */
@@ -109,6 +125,7 @@ export async function collectSystem() {
     kernel: os.release(),
     cpu: cpuName(),
     cpuCores: os.cpus().length,
+    cpuPhysicalCores: cpuPhysicalCores(),
     cpuLoad: cpuLoadPercent(),
     memTotalMb: mem.totalMb,
     memUsedMb: mem.usedMb,

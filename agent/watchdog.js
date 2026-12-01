@@ -1,5 +1,6 @@
-// 采集端看门狗：崩溃重启、算力掉零/骤降重启、过热保护
+// 采集端看门狗：崩溃重启、算力掉零/骤降重启、按设备类型（CPU/GPU）独立过热保护
 import { num, now } from '../shared/util.js';
+import { DEFAULT_GPU_MAX_TEMP_C, DEFAULT_CPU_MAX_TEMP_C } from '../shared/miners.js';
 
 export class Watchdog {
   constructor({ log, runner }) {
@@ -17,7 +18,7 @@ export class Watchdog {
   }
 
   /** 每次心跳调用。返回是否需要动作（内部已执行或标记） */
-  async check({ profile, minerState, stats, tempMax, enabled }) {
+  async check({ profile, minerState, stats, tempMax, deviceType = 'gpu', enabled }) {
     if (!profile || !enabled) {
       this.state = 'idle';
       this.coolingDown = false;
@@ -32,8 +33,11 @@ export class Watchdog {
       return { action: null };
     }
     const t = now();
+    const isCpu = deviceType === 'cpu';
+    const devLabel = isCpu ? 'CPU' : 'GPU';
+    const defaultMaxTemp = isCpu ? DEFAULT_CPU_MAX_TEMP_C : DEFAULT_GPU_MAX_TEMP_C;
     const cfg = {
-      maxTempC: num(wd.maxTempC) ?? 85,
+      maxTempC: num(wd.maxTempC) ?? defaultMaxTemp,
       minHashratePercent: num(wd.minHashratePercent) ?? 60, // 最低算力占比（低于基准该百分比即重启）
       crashRestart: wd.crashRestart !== false,
       restartDelaySec: num(wd.restartDelaySec) ?? 10,
@@ -42,23 +46,23 @@ export class Watchdog {
       coolHysteresisC: num(wd.coolHysteresisC) ?? 5,
     };
 
-    // 1) 过热保护（带回差冷却，绝不穿透到崩溃重启）
+    // 1) 过热保护（按币种/设备类型独立绑定 CPU 或 GPU 温度，带回差冷却，绝不穿透到崩溃重启）
     if (tempMax !== null && tempMax >= cfg.maxTempC) {
       if (!this.hotSince) this.hotSince = t;
       this.state = this.coolingDown ? 'cooling' : 'hot';
       // 持续 30 秒过热则停止矿工，进入冷却期
       if (t - this.hotSince > 30_000 && minerState === 'running') {
-        this.log?.warn?.(`GPU 温度 ${tempMax}°C 超过 ${cfg.maxTempC}°C，停止矿工保护硬件`);
+        this.log?.warn?.(`${devLabel} 温度 ${tempMax}°C 超过 ${cfg.maxTempC}°C，停止矿工保护硬件`);
         await this.runner.stop();
         this.coolingDown = true;
         this.state = 'cooling';
         this.hotSince = t;
-        return { action: 'stopped-hot', detail: `温度 ${tempMax}°C 超过阈值` };
+        return { action: 'stopped-hot', detail: `${devLabel} 温度 ${tempMax}°C 超过阈值 ${cfg.maxTempC}°C` };
       }
       // 仍在高温状态下，如果矿工已停机则保持冷却，绝不拉起
       if (this.coolingDown || minerState !== 'running') {
         this.state = 'cooling';
-        return { action: 'cooling', detail: `等待降温（当前 ${tempMax}°C，阈值 ${cfg.maxTempC}°C）` };
+        return { action: 'cooling', detail: `等待 ${devLabel} 降温（当前 ${tempMax}°C，阈值 ${cfg.maxTempC}°C）` };
       }
     } else {
       this.hotSince = 0;
