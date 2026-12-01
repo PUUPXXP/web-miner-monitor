@@ -96,7 +96,12 @@ export function prefersJson(req) {
 
 /** 简单静态文件服务（带缓存头 + 防目录穿越） */
 export function serveStatic(rootDir, urlPath, req, res) {
-  let rel = decodeURIComponent(urlPath.split('?')[0]);
+  let rel;
+  try {
+    rel = decodeURIComponent(urlPath.split('?')[0]);
+  } catch {
+    return sendError(res, 400, '无效路径编码');
+  }
   if (rel === '/' || rel === '') rel = '/index.html';
   const filePath = path.normalize(path.join(rootDir, rel));
   if (!filePath.startsWith(path.normalize(rootDir + path.sep))) {
@@ -146,7 +151,11 @@ export function makeRouter() {
         const m = r.re.exec(pathname);
         if (!m) continue;
         const params = {};
-        r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+        try {
+          r.keys.forEach((k, i) => { params[k] = decodeURIComponent(m[i + 1]); });
+        } catch {
+          return null;
+        }
         return { handler: r.handler, params };
       }
       return null;

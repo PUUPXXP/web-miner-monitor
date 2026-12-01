@@ -16,27 +16,45 @@ export class History {
     this.db = db;
   }
 
-  /** 机群总算力/功耗曲线（按币种分别汇总） */
+  /** 机群总算力/功耗曲线（按币种分别汇总，跨多个 5 分钟桶时取均值避免放大） */
   fleetSeries({ from, to, granularity, coin = null }) {
     const step = Math.max(60, Number(granularity) || pickGranularity(to - from)) * 1000;
     const rows = this.db.db.prepare(`SELECT coin, ts, hashrate, rigs, power, accepted, rejected FROM buckets
       WHERE ts BETWEEN ? AND ? ${coin ? 'AND coin = ?' : ''} ORDER BY ts ASC`).all(from, to, ...(coin ? [coin] : []));
+    // 先按 (step, ts) 聚合各币种，再在 step 内对不同时间桶取平均
     const byStep = new Map();
     for (const r of rows) {
       const key = Math.floor(r.ts / step) * step;
-      let agg = byStep.get(key);
-      if (!agg) { agg = { ts: key, hashrate: 0, power: 0, rigs: 0, accepted: 0, rejected: 0, coins: {} }; byStep.set(key, agg); }
-      agg.hashrate += num(r.hashrate) ?? 0;
-      agg.power += num(r.power) ?? 0;
-      agg.rigs += num(r.rigs) ?? 0;
-      agg.accepted += num(r.accepted) ?? 0;
-      agg.rejected += num(r.rejected) ?? 0;
-      agg.coins[r.coin] = (agg.coins[r.coin] || 0) + (num(r.hashrate) ?? 0);
+      let s = byStep.get(key);
+      if (!s) { s = { ts: key, buckets: new Map(), coinSum: {}, coinCnt: {} }; byStep.set(key, s); }
+      let b = s.buckets.get(r.ts);
+      if (!b) { b = { hashrate: 0, power: 0, rigs: 0, accepted: 0, rejected: 0 }; s.buckets.set(r.ts, b); }
+      b.hashrate += num(r.hashrate) ?? 0;
+      b.power += num(r.power) ?? 0;
+      b.rigs += num(r.rigs) ?? 0;
+      b.accepted += num(r.accepted) ?? 0;
+      b.rejected += num(r.rejected) ?? 0;
+      s.coinSum[r.coin] = (s.coinSum[r.coin] || 0) + (num(r.hashrate) ?? 0);
+      s.coinCnt[r.coin] = (s.coinCnt[r.coin] || 0) + 1;
     }
-    return [...byStep.values()].sort((a, b) => a.ts - b.ts);
+    return [...byStep.values()].map((s) => {
+      const list = [...s.buckets.values()];
+      const n = list.length || 1;
+      const coins = {};
+      for (const c of Object.keys(s.coinSum)) coins[c] = round2(s.coinSum[c] / (s.coinCnt[c] || 1));
+      return {
+        ts: s.ts,
+        hashrate: round2(list.reduce((a, b) => a + b.hashrate, 0) / n),
+        power: round2(list.reduce((a, b) => a + b.power, 0) / n),
+        rigs: Math.round(list.reduce((a, b) => a + b.rigs, 0) / n),
+        accepted: Math.max(...list.map((b) => b.accepted), 0),
+        rejected: Math.max(...list.map((b) => b.rejected), 0),
+        coins,
+      };
+    }).sort((a, b) => a.ts - b.ts);
   }
 
-  /** 单机曲线：优先 rig_buckets，没有则为空 */
+  /** 单机曲线：优先 rig_buckets，跨多个 5 分钟桶时取均值避免放大 */
   rigSeries(rigId, { from, to, granularity }) {
     const step = Math.max(60, Number(granularity) || pickGranularity(to - from)) * 1000;
     const rows = this.db.db.prepare(`SELECT ts, hashrate, power, temp_max, fan_max, accepted, rejected, samples
@@ -53,11 +71,17 @@ export class History {
       agg.power += num(r.power) ?? 0;
       agg.tempMax = Math.max(agg.tempMax, num(r.temp_max) ?? 0);
       agg.fanMax = Math.max(agg.fanMax, num(r.fan_max) ?? 0);
-      agg.accepted += num(r.accepted) ?? 0;
-      agg.rejected += num(r.rejected) ?? 0;
+      agg.accepted = Math.max(agg.accepted, num(r.accepted) ?? 0);
+      agg.rejected = Math.max(agg.rejected, num(r.rejected) ?? 0);
       agg.n += 1;
     }
-    return [...byStep.values()].map((a) => ({ ...a, tempMax: a.tempMax || null, fanMax: a.fanMax || null })).sort((a, b) => a.ts - b.ts);
+    return [...byStep.values()].map((a) => ({
+      ...a,
+      hashrate: round2(a.hashrate / (a.n || 1)),
+      power: round2(a.power / (a.n || 1)),
+      tempMax: a.tempMax || null,
+      fanMax: a.fanMax || null,
+    })).sort((a, b) => a.ts - b.ts);
   }
 
   /** 逐卡曲线（直接读 10s 采样，按 GPU 分组） */
@@ -105,8 +129,12 @@ export class History {
     const rigs = this.db.listRigs();
     let n = 0;
     for (const rig of rigs) {
-      const rows = this.db.db.prepare(`SELECT COUNT(*) AS n, AVG(hashrate) AS hr, AVG(power) AS pw,
-        MAX(temp) AS tmax, MAX(fan) AS fmax FROM gpu_samples WHERE rig_id = ? AND ts >= ? AND ts < ?`).get(rig.id, from, to);
+      // 先按采样时刻 ts 对多卡求和得到整机算力/功耗，再对 5 分钟窗口取平均
+      const rows = this.db.db.prepare(`SELECT COUNT(*) AS n, AVG(hr) AS hr, AVG(pw) AS pw,
+        MAX(tmax) AS tmax, MAX(fmax) AS fmax FROM (
+          SELECT ts, SUM(hashrate) AS hr, SUM(power) AS pw, MAX(temp) AS tmax, MAX(fan) AS fmax
+          FROM gpu_samples WHERE rig_id = ? AND ts >= ? AND ts < ? GROUP BY ts
+        )`).get(rig.id, from, to);
       if (!rows || !rows.n) continue;
       this.db.insertRigBucket(rig.id, from, {
         hashrate: round2(rows.hr),
@@ -119,7 +147,7 @@ export class History {
       });
       n++;
     }
-    // 币种汇总（用当前在线数据：当前版本的机群桶在采集时实时更新更简单）
+    // 币种汇总（含双挖副币种）
     this.rollupCoins(from);
     return n;
   }
@@ -127,9 +155,12 @@ export class History {
   rollupCoins(ts) {
     const rigs = this.db.listRigs();
     const byCoin = new Map();
+    const ensure = (coin) => {
+      if (!byCoin.has(coin)) byCoin.set(coin, { hashrate: 0, rigs: 0, power: 0, accepted: 0, rejected: 0 });
+      return byCoin.get(coin);
+    };
     for (const r of rigs) {
-      if (!byCoin.has(r.coin)) byCoin.set(r.coin, { hashrate: 0, rigs: 0, power: 0, accepted: 0, rejected: 0 });
-      const c = byCoin.get(r.coin);
+      const c = ensure(r.coin);
       if (r.online) {
         c.hashrate += num(r.total_hashrate) ?? 0;
         c.rigs += 1;
@@ -137,6 +168,13 @@ export class History {
       }
       c.accepted += num(r.accepted) ?? 0;
       c.rejected += num(r.rejected) ?? 0;
+      // 双挖副币种：计入算力与份额，功耗仍归主币种避免重复计算
+      if (r.secondary_flight_sheet_id && r.secondary_coin) {
+        const sc = ensure(r.secondary_coin);
+        if (r.online) sc.hashrate += num(r.secondary_hashrate) ?? 0;
+        sc.accepted += num(r.secondary_accepted) ?? 0;
+        sc.rejected += num(r.secondary_rejected) ?? 0;
+      }
     }
     for (const [coin, v] of byCoin) {
       this.db.insertBucket(coin, ts, {

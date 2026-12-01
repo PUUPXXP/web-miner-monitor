@@ -2,7 +2,8 @@
 # ============================================================
 # MinerOS 构建钩子：安装 Node.js 到 /opt/mineros/node
 # 优先使用构建缓存（os/build/cache/node-*.tar.xz），
-# 其次从 nodejs.org 下载并校验 sha256。
+# 优先使用构建缓存（os/build/cache/node-*.tar.xz），
+# 其次从国内镜像源（npmmirror / 阿里云 / 清华 / 中科大）下载并校验 sha256。
 # ============================================================
 set -eu
 echo ">>> Node.js hook"
@@ -10,7 +11,7 @@ echo ">>> Node.js hook"
 NODE_VERSION="${NODE_VERSION:-v24.11.0}"
 ARCH="linux-x64"
 TARBALL="node-${NODE_VERSION}-${ARCH}.tar.xz"
-URL="https://nodejs.org/dist/${NODE_VERSION}/${TARBALL}"
+MIRRORS="https://cdn.npmmirror.com/binaries/node https://mirrors.aliyun.com/nodejs-release https://mirrors.tuna.tsinghua.edu.cn/nodejs-release https://mirrors.ustc.edu.cn/node"
 
 if [ -x /opt/mineros/node/bin/node ]; then
   echo "Node 已存在: $(/opt/mineros/node/bin/node --version)"
@@ -26,15 +27,19 @@ for c in /root/config/cache/node-*.tar.xz /root/node-*.tar.xz /opt/mineros/node-
   [ -f "$c" ] && CACHED="$c" && break
 done
 
+USED_BASE="https://cdn.npmmirror.com/binaries/node"
 if [ -n "$CACHED" ]; then
   echo "使用缓存 Node 包: $CACHED"
   cp "$CACHED" "$TMP/$TARBALL"
 else
-  echo "下载 $URL"
-  for i in 1 2 3; do
-    if curl -fsSL --retry 2 --connect-timeout 20 "$URL" -o "$TMP/$TARBALL"; then break; fi
-    echo "重试 $i ..."
-    sleep 3
+  for BASE in $MIRRORS; do
+    URL="${BASE}/${NODE_VERSION}/${TARBALL}"
+    echo "下载 $URL"
+    if curl -fsSL --retry 2 --connect-timeout 15 "$URL" -o "$TMP/$TARBALL"; then
+      USED_BASE="$BASE"
+      break
+    fi
+    echo "镜像不可达，切换下一个 ..."
   done
 fi
 
@@ -43,8 +48,8 @@ if [ ! -s "$TMP/$TARBALL" ]; then
   exit 0
 fi
 
-# 2) 校验（有官方 SHASUMS256.txt 时）
-if curl -fsSL --connect-timeout 15 "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" -o "$TMP/SHASUMS256.txt" 2>/dev/null; then
+# 2) 校验（国内镜像 SHASUMS256.txt）
+if curl -fsSL --connect-timeout 15 "${USED_BASE}/${NODE_VERSION}/SHASUMS256.txt" -o "$TMP/SHASUMS256.txt" 2>/dev/null; then
   EXPECTED="$(grep " $TARBALL\$" "$TMP/SHASUMS256.txt" | awk '{print $1}')"
   ACTUAL="$(sha256sum "$TMP/$TARBALL" | awk '{print $1}')"
   if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$ACTUAL" ]; then

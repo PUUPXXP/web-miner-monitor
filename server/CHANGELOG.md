@@ -1,0 +1,28 @@
+# `server/` 模块改动日志（服务端）
+
+> **模块职责**：HTTP/WebSocket 监控中心后端，负责矿机注册与鉴权、采集端一键安装脚本动态打包、遥测与历史曲线存储（`node:sqlite`）、在线升级包与矿工中转缓存、MinerOS 镜像管理及多渠道告警。
+> **协作规范**：后续修改 `server/` 下任何文件时，请在此文件顶部追加记录，并在根目录 `../CHANGELOG.md` 同步摘要。
+
+## v1.4.2 (2026-12-01)
+
+- **`bundle.js`（Windows 安装脚本国内镜像 + 防红字闪退重构）**：
+  - `installScript()` 移除国外 `nodejs.org` 直链，改为自动轮询 5 个国内镜像源（npmmirror CDN、阿里云、清华 TUNA、华为云、中科大）下载 Node.js LTS v22.14.0，并关闭 `Invoke-WebRequest` 进度条渲染提速。
+  - OpenSSH 组件在系统源不可达时自动从国内镜像拉取 `Win32-OpenSSH` 安装。
+  - 下载 `.ps1` 支持输出标准 **UTF-8 BOM (`\uFEFF`) + CRLF**，解决 Windows PowerShell 5.1 按 GBK 解析中文报错的问题；内置 `Unblock-File`、非管理员自动触发 UAC 提权重启窗口、全局 `try/catch/finally`、安装日志写入 `%TEMP%\miner-agent-install.log` 及强制 `Read-Host` 停窗。
+  - 新增 `installBatScript()`：生成内嵌 Base64 脚本的纯 ASCII `.bat` 一键双击安装器，彻底绕过新装 Windows 默认 `ExecutionPolicy = Restricted` 拦截 `.ps1` 导致的瞬间红字闪退。
+  - `buildAgentZip()` 过滤 `.md` 文档，保持采集端下发包精简。
+- **`api.js`**：
+  - 新增 `GET /api/agent/install.bat` 与 `GET /api/rigs/:id/install.bat` 双击安装器下载路由；`.ps1` 下载路由默认开启 `withBom: true`。
+  - 完善接口输入校验与安全防护。
+- **`updates.js`（服务端矿工中转缓存镜像更新）**：
+  - `_downloadViaMirrors()` 统一接入 `expandGithubMirrors()`（`ghfast.top`、`ghproxy.net`），剔除失效返回 403/超时的旧代理；修复镜像包装 URL 的归档文件名提取，并补齐 Linux 平台预设镜像回退。
+- **`alerts.js`、`auth.js`、`db.js`、`history.js`、`http.js`、`collector.js`、`app.js`、`os-image.js`**：
+  - Webhook 通知增加异步 DNS 解析防内网 SSRF 与禁止重定向；历史表查询与采样清理优化；`agentTarball()` 排除 `.md` 文件。
+
+## v1.4.1 (2026-12-01)
+
+- **`api.js`**：保存飞行表时拦截 `YOUR_MONERO_WALLET` / `YOUR_PEARL_WALLET` / `REPLACE_ME` 等占位符钱包地址。
+
+## v1.4.0 (2026-12-01)
+
+- **`db.js`、`collector.js`、`api.js`**：新增双挖（主/副飞行表）8 个数据表字段、遥测入库与收益合并计算。

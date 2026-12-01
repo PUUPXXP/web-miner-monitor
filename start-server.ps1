@@ -1,11 +1,11 @@
-# 启动服务端（Windows）
+﻿# 启动服务端（Windows）
 # 用法：双击 run-server.bat，或在 PowerShell 里执行 .\start-server.ps1
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $node) {
-  Write-Host "未检测到 Node.js。请先安装 Node.js 22.5+（https://nodejs.org/）。" -ForegroundColor Red
+  Write-Host "未检测到 Node.js。请先安装 Node.js 22.5+（国内镜像：https://npmmirror.com/mirrors/node/）。" -ForegroundColor Red
   exit 1
 }
 $ver = & $node -e "process.stdout.write(process.versions.node)"

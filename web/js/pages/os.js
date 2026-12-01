@@ -81,13 +81,16 @@ export function OsPage(root) {
     const base = d.defaultServerUrl || location.origin;
     let selectedId = '';
     const scriptUrl = () => (selectedId ? `/api/rigs/${selectedId}/install` : '/api/agent/install.ps1');
+    const batUrl = () => (selectedId ? `/api/rigs/${selectedId}/install.bat` : '/api/agent/install.bat');
 
-    const dlLink = h('a', { class: 'btn btn-primary', href: scriptUrl(), download: '' }, '⬇ 下载 install.ps1');
+    const dlBatLink = h('a', { class: 'btn btn-primary', href: batUrl(), download: '' }, '⬇ 下载 install.bat（推荐双击）');
+    const dlLink = h('a', { class: 'btn', href: scriptUrl(), download: '' }, '⬇ 下载 .ps1');
     const sel = h('select', {
       class: 'select',
       style: { width: 'auto', minWidth: '210px' },
       onchange: (e) => {
         selectedId = e.target.value;
+        dlBatLink.href = batUrl();
         dlLink.href = scriptUrl();
       },
     },
@@ -106,12 +109,13 @@ export function OsPage(root) {
           wide: true,
           body: h('div', {},
             h('p', { class: 'muted', style: { marginTop: 0, fontSize: '13px' } },
-              '在 Windows 矿机以管理员身份打开 PowerShell，下载后运行 ', h('code', {}, 'powershell -ExecutionPolicy Bypass -File install-windows-agent.ps1'), '，或直接复制下方内容保存为 .ps1 执行：'),
+              '推荐下载 ', h('code', {}, 'install.bat'), ' 直接双击运行（免执行策略限制、自动提权、报错不闪退）；若使用 ', h('code', {}, '.ps1'), ' 可直接右键「使用 PowerShell 运行」或在管理员 PowerShell 中粘贴：'),
             h('div', { class: 'logview', style: { maxHeight: '320px' } }, text),
           ),
           footer: h('div', { class: 'btn-row' },
             h('button', { class: 'btn', onclick: () => { navigator.clipboard?.writeText(text); toast('已复制安装脚本', 'ok'); } }, '复制脚本'),
-            h('a', { class: 'btn btn-primary', href: scriptUrl(), download: '' }, '⬇ 下载 .ps1'),
+            h('a', { class: 'btn btn-primary', href: batUrl(), download: '' }, '⬇ 下载 .bat（推荐）'),
+            h('a', { class: 'btn', href: scriptUrl(), download: '' }, '⬇ 下载 .ps1'),
             h('button', { class: 'btn', onclick: () => modal.close() }, '关闭'),
           ),
         });
@@ -128,13 +132,14 @@ export function OsPage(root) {
               h('span', { class: 'badge badge-accent', style: { marginLeft: '8px' } }, 'Windows 10 / 11'),
             ),
             h('div', { class: 'dim', style: { fontSize: '12.5px' } },
-              `采集端 v${d.agentVersion || '-'} · 一键自动安装 Node.js、下载采集端、注册 SYSTEM 开机自启计划任务`),
+              `采集端 v${d.agentVersion || '-'} · 国内镜像加速安装 Node.js、下载采集端、注册 SYSTEM 开机自启计划任务`),
             h('div', { class: 'dim', style: { fontSize: '12px', marginTop: '2px' } },
-              `服务器地址：${base}（通用脚本无需先建矿机，运行后自动出现在「待分组」）`),
+              `服务器地址：${base}（推荐下载 .bat 双击运行，免 PowerShell 策略拦截且防闪退）`),
           ),
         ),
         h('div', { class: 'btn-row', style: { flexWrap: 'wrap' } },
           sel,
+          dlBatLink,
           dlLink,
           h('button', { class: 'btn', onclick: openScript }, '查看 / 复制'),
           h('a', { class: 'btn', href: '/api/agent/bundle', download: '' }, '⬇ 采集端 ZIP'),

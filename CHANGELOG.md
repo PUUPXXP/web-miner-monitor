@@ -1,6 +1,31 @@
 # 更新日志（Changelog）
 
-本文件记录 `web-miner-monitor`（矿机监控中心与采集端）的所有版本变更。
+本文件记录 `web-miner-monitor`（矿机监控中心与采集端）的全局版本变更。
+
+> **模块化日志规范（供开发者与 AI 协作）**：本项目采用模块化演进，**每次修改某个子模块时，必须同步在该模块的 `CHANGELOG.md` 顶部记录具体变更**，并在本文件汇总里程碑版本：
+> - 服务端模块：[server/CHANGELOG.md](server/CHANGELOG.md)
+> - 采集端模块：[agent/CHANGELOG.md](agent/CHANGELOG.md)
+> - 公共协议与矿工/镜像目录：[shared/CHANGELOG.md](shared/CHANGELOG.md)
+> - 前端控制台：[web/CHANGELOG.md](web/CHANGELOG.md)
+> - 运维与下载脚本：[scripts/CHANGELOG.md](scripts/CHANGELOG.md)
+> - MinerOS 镜像构建：[os/CHANGELOG.md](os/CHANGELOG.md)
+> - 服务器部署配置：[deploy/CHANGELOG.md](deploy/CHANGELOG.md)
+
+## v1.4.2 (2026-12-01)
+
+### 修复与优化
+- **采集端与插件全面切换国内镜像源**（`server/bundle.js`、`shared/miners.js`、`agent/updater.js`、`server/updates.js`、`agent/agent.js`、`scripts/miner-download.ps1`、`os/live-build/.../0150-nodejs.hook.chroot`）：
+  - Windows 安装脚本下载 Node.js LTS 改为自动轮询 5 个国内镜像源（npmmirror CDN、阿里云、清华 TUNA、华为云、中科大），并关闭 `Invoke-WebRequest` 进度条渲染大幅提速。
+  - Windows OpenSSH 组件在系统更新源不可用时，自动回退从国内 GitHub 镜像（`ghfast.top` / `ghproxy.net`）下载 `Win32-OpenSSH` 安装。
+  - 所有挖矿内核/插件默认下载地址与自动拉取链路（含服务端缓存、采集端直拉、`miner-download.ps1` 及 Linux 端包）统一优先走国内加速镜像（`ghfast.top`、`ghproxy.net`），剔除已失效的镜像节点。
+- **彻底解决 Windows 安装脚本右键 PowerShell 运行红字闪退问题**（`server/bundle.js`、`server/api.js`、`web/js/pages/os.js`、`web/js/pages/rig.js`、`web/js/pages/dashboard.js`）：
+  - `.ps1` 下载响应补充标准 UTF-8 BOM（`\uFEFF`）与 CRLF 换行，解决 Windows PowerShell 5.1 按 GBK 解析 UTF-8 中文引发的语法红字报错。
+  - `.ps1` 内置 `Unblock-File` 解锁、非管理员运行自动触发 UAC 提权重启窗口、顶层 `try/catch/finally` 异常捕获、安装日志落盘（`%TEMP%\miner-agent-install.log`）以及结束/报错强制 `Read-Host` 停窗。
+  - 新增免 PowerShell `ExecutionPolicy` 拦截的 `.bat` 一键双击安装器（`/api/agent/install.bat` 与 `/api/rigs/:id/install.bat`），解决新装 Windows 默认禁止运行 `.ps1` 导致的未进脚本即红字闪退问题。
+- **双挖同内核防误杀、安全加固与模块化日志体系**（`agent/miner.js`、`agent/platform/`、`server/alerts.js`、`deploy/install.sh` 及各模块 `CHANGELOG.md`）：
+  - 双挖运行相同矿工内核时按 PID 排除列表与 API 端口精确识别进程，防止误杀；Webhook 通知增加异步 DNS 防 SSRF；服务端与采集端版本号统一对齐为 `v1.4.2`；建立 7 个核心模块独立 `CHANGELOG.md`。
+
+---
 
 ## v1.4.1 (2026-12-01)
 

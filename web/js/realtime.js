@@ -104,6 +104,11 @@ class Realtime {
         store.set({ price: msg.price, net: msg.net });
         this.emit('network', msg);
         break;
+      case 'ping':
+        if (this.ws?.readyState === 1) {
+          try { this.ws.send(JSON.stringify({ type: 'pong', t: Date.now() })); } catch { /* ignore */ }
+        }
+        break;
       case 'pong':
         break;
       default:

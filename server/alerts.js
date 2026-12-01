@@ -1,4 +1,5 @@
 // 告警引擎：规则求值 -> 触发/恢复 -> 多渠道通知
+import dns from 'node:dns/promises';
 import { now, num } from '../shared/util.js';
 
 const CHECK_MS = 15_000;
@@ -167,13 +168,15 @@ export class AlertEngine {
 
   async sendDiscord(webhookUrl, text, { throwOnError = false } = {}) {
     try {
-      assertSafeWebhookUrl(webhookUrl);
+      await assertSafeWebhookUrlAsync(webhookUrl);
       const r = await fetch(webhookUrl, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ content: `**矿机告警**\n${text}` }),
+        redirect: 'manual',
         signal: AbortSignal.timeout(10_000),
       });
+      if (r.status >= 300 && r.status < 400) throw new Error('禁止通知目标重定向');
       if (!r.ok) {
         this.log?.warn?.(`Discord 通知失败: HTTP ${r.status}`);
         if (throwOnError) throw new Error(`Discord 通知失败: HTTP ${r.status}`);
@@ -186,13 +189,15 @@ export class AlertEngine {
 
   async sendWebhook(url, payload, { throwOnError = false } = {}) {
     try {
-      assertSafeWebhookUrl(url);
+      await assertSafeWebhookUrlAsync(url);
       const r = await fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
+        redirect: 'manual',
         signal: AbortSignal.timeout(10_000),
       });
+      if (r.status >= 300 && r.status < 400) throw new Error('禁止通知目标重定向');
       if (!r.ok) {
         this.log?.warn?.(`Webhook 通知失败: HTTP ${r.status}`);
         if (throwOnError) throw new Error(`Webhook 通知失败: HTTP ${r.status}`);
@@ -222,6 +227,18 @@ export class AlertEngine {
   }
 }
 
+function isPrivateHostOrIp(raw) {
+  const host = String(raw || '').replace(/^\[|\]$/g, '').replace(/^::ffff:/i, '').toLowerCase();
+  return (
+    host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
+    host === '0.0.0.0' || host === '::' || host === '::1' ||
+    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
+    /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host) ||
+    /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe[89ab][0-9a-f]:/i.test(host)
+  );
+}
+
 /** 校验通知目标地址，阻止向回环/内网/云元数据地址发起 SSRF（可通过 MM_ALLOW_PRIVATE_WEBHOOK=true 放行） */
 export function assertSafeWebhookUrl(rawUrl) {
   let u;
@@ -230,17 +247,26 @@ export function assertSafeWebhookUrl(rawUrl) {
     throw new Error('通知地址仅支持 http/https 协议');
   }
   if (process.env.MM_ALLOW_PRIVATE_WEBHOOK === 'true') return u.toString();
-  const host = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
-  if (
-    host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
-    host === '0.0.0.0' || host === '::' || host === '::1' ||
-    /^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) ||
-    /^169\.254\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
-    /^f[cd][0-9a-f]{2}:/i.test(host) || /^fe80:/i.test(host)
-  ) {
+  if (isPrivateHostOrIp(u.hostname)) {
     throw new Error('禁止将通知地址指向本机或内网地址（如需允许请设置 MM_ALLOW_PRIVATE_WEBHOOK=true）');
   }
   return u.toString();
+}
+
+/** 含 DNS 解析结果的 SSRF 校验，防止 DNS 重绑定或域名指向内网 IP */
+export async function assertSafeWebhookUrlAsync(rawUrl) {
+  const verified = assertSafeWebhookUrl(rawUrl);
+  if (process.env.MM_ALLOW_PRIVATE_WEBHOOK === 'true') return verified;
+  const host = new URL(verified).hostname.replace(/^\[|\]$/g, '');
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host) && !host.includes(':')) {
+    const records = await dns.lookup(host, { all: true }).catch(() => []);
+    for (const r of records) {
+      if (isPrivateHostOrIp(r.address)) {
+        throw new Error('通知目标域名解析到内网或本机地址，已拦截');
+      }
+    }
+  }
+  return verified;
 }
 
 function compare(value, cmp, threshold) {

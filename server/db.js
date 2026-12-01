@@ -439,8 +439,11 @@ export class DB {
     this.db.prepare('DELETE FROM gpu_samples WHERE ts < ?').run(olderThan);
     const n = this.db.prepare('SELECT COUNT(*) AS n FROM gpu_samples').get()?.n ?? 0;
     if (n > maxRows) {
-      this.db.prepare(`DELETE FROM gpu_samples WHERE rowid IN
-        (SELECT rowid FROM gpu_samples ORDER BY ts ASC LIMIT ?)`).run(n - maxRows);
+      // gpu_samples 为 WITHOUT ROWID 表，不能查询 rowid，按时间索引定位截断边界清理
+      const cutoff = this.db.prepare('SELECT ts FROM gpu_samples ORDER BY ts DESC LIMIT 1 OFFSET ?').get(maxRows)?.ts;
+      if (cutoff !== undefined && cutoff !== null) {
+        this.db.prepare('DELETE FROM gpu_samples WHERE ts <= ?').run(cutoff);
+      }
     }
   }
 
@@ -522,9 +525,13 @@ export class DB {
       .run(id, rigId, type, payload ? JSON.stringify(payload) : null, 'pending', now());
     return id;
   }
-  finishCommand(id, status, result) {
-    this.db.prepare('UPDATE commands SET status = ?, result = ?, done_at = ? WHERE id = ?')
-      .run(status, String(result ?? '').slice(0, 4000), now(), id);
+  finishCommand(id, status, result, rigId = null) {
+    const res = rigId
+      ? this.db.prepare('UPDATE commands SET status = ?, result = ?, done_at = ? WHERE id = ? AND rig_id = ?')
+        .run(status, String(result ?? '').slice(0, 4000), now(), id, rigId)
+      : this.db.prepare('UPDATE commands SET status = ?, result = ?, done_at = ? WHERE id = ?')
+        .run(status, String(result ?? '').slice(0, 4000), now(), id);
+    return res?.changes ?? 0;
   }
   pendingCommandsFor(rigId) {
     return this.db.prepare("SELECT * FROM commands WHERE rig_id = ? AND status IN ('pending','sent') ORDER BY created_at").all(rigId);
@@ -560,7 +567,7 @@ export class DB {
       VALUES(?,?,?,?,?,?, 'pending', 0, '', ?)`).run(id, rigId, kind, targetId, fromVersion, toVersion, now());
     return id;
   }
-  updateJob(id, patch) {
+  updateJob(id, patch, rigId = null) {
     const allowed = ['status', 'progress', 'message', 'done_at'];
     const sets = [];
     const vals = [];
@@ -569,9 +576,13 @@ export class DB {
       sets.push(`${k} = ?`);
       vals.push(v);
     }
-    if (!sets.length) return;
+    if (!sets.length) return 0;
     vals.push(id);
-    this.db.prepare(`UPDATE update_jobs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    const sql = rigId
+      ? `UPDATE update_jobs SET ${sets.join(', ')} WHERE id = ? AND rig_id = ?`
+      : `UPDATE update_jobs SET ${sets.join(', ')} WHERE id = ?`;
+    if (rigId) vals.push(rigId);
+    return this.db.prepare(sql).run(...vals)?.changes ?? 0;
   }
   recentUpdateJobs(limit = 100) {
     return this.db.prepare(`SELECT j.*, r.name AS rig_name FROM update_jobs j

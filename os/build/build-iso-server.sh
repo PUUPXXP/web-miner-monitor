@@ -269,7 +269,7 @@ if [ ! -s "$PROJECT_DIR/os/build/cache/$NODE_TGZ" ]; then
   step "下载 Node $NODE_VERSION"
   set_status "preparing" 24 "下载 Node 运行时"
   ok=0
-  for base in "https://cdn.npmmirror.com/binaries/node" "https://nodejs.org/dist" "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release"; do
+  for base in "https://cdn.npmmirror.com/binaries/node" "https://mirrors.aliyun.com/nodejs-release" "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release" "https://mirrors.ustc.edu.cn/node"; do
     if curl -fsSL -m 180 -o "$PROJECT_DIR/os/build/cache/$NODE_TGZ" "$base/$NODE_VERSION/$NODE_TGZ" 2>/dev/null; then ok=1; break; fi
   done
   [ "$ok" = "1" ] || fail "下载 Node 失败"

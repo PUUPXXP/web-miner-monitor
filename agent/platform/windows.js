@@ -18,16 +18,27 @@ export function createPlatform() {
       return new RegExp(`"${pid}"`).test(r.stdout);
     },
 
-    async findProcessByExe(exePath) {
+    async findProcessByExe(exePath, { excludePids = [], apiPort = null } = {}) {
       if (!exePath) return null;
-      const name = path.basename(exePath).toLowerCase().replace(/\.exe$/i, '');
-      const r = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-        `Get-Process -Name '${name}' -ErrorAction SilentlyContinue | Select-Object -First 1 Id,StartTime | ConvertTo-Json -Compress`], { timeout: 8000 });
+      const base = path.basename(exePath).toLowerCase();
+      const safeBase = base.replace(/'/g, "''");
+      const excluded = new Set((excludePids || []).map(Number).filter(Boolean));
+      const ps = `Get-CimInstance Win32_Process -Filter "Name='${safeBase}'" -ErrorAction SilentlyContinue | Select-Object ProcessId,CreationDate,CommandLine | ConvertTo-Json -Compress`;
+      const r = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 8000 });
       if (!r.ok || !r.stdout.trim()) return null;
       try {
-        const j = JSON.parse(r.stdout.trim().split(/\r?\n/).pop());
-        if (!j?.Id) return null;
-        return { pid: j.Id, startedAt: parsePsDate(j.StartTime) };
+        const raw = JSON.parse(r.stdout.trim().split(/\r?\n/).pop());
+        const list = (Array.isArray(raw) ? raw : [raw]).filter((p) => p?.ProcessId && !excluded.has(Number(p.ProcessId)));
+        if (!list.length) return null;
+        let hit = null;
+        if (apiPort) {
+          const portRe = new RegExp(`(?:--http-port|--api-port|--api_listen|--api)\\s*[=:]?\\s*(?:127\\.0\\.0\\.1:)?${Number(apiPort)}(?:\\s|$)`, 'i');
+          hit = list.find((p) => portRe.test(String(p.CommandLine || '')));
+        }
+        // 双挖场景下如有排除 PID 且指定了 apiPort，未命中对应端口时不盲认其他实例，避免误杀
+        if (!hit && !(excluded.size && apiPort)) hit = list[0];
+        if (!hit) return null;
+        return { pid: Number(hit.ProcessId), startedAt: parsePsDate(hit.CreationDate) };
       } catch {
         return null;
       }

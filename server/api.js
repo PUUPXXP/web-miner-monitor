@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeRouter, sendJson, sendError, sendText, readBody, clientIp, HttpError } from './http.js';
-import { buildAgentZip, installScript } from './bundle.js';
+import { buildAgentZip, installScript, installBatScript } from './bundle.js';
 import { now, num, round, isPlainObject, hashPassword, verifyPassword, randomId } from '../shared/util.js';
 import { COINS, MINERS, POOL_PRESETS, ALGO_PRESETS, pearlSubsidy } from '../shared/miners.js';
 import { buildCoinRegistry, normalizeCoin } from '../shared/coins.js';
@@ -246,7 +246,12 @@ export function createApi(ctx) {
   });
 
   const publicBase = (req) => {
-    if (req.query?.base) return String(req.query.base).replace(/\/+$/, '');
+    if (req.user && req.query?.base) {
+      try {
+        const u = new URL(String(req.query.base).trim());
+        if (u.protocol === 'http:' || u.protocol === 'https:') return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+      } catch { /* ignore invalid base */ }
+    }
     if (S().publicUrl) return String(S().publicUrl).replace(/\/+$/, '');
     if (process.env.MM_PUBLIC_URL) return String(process.env.MM_PUBLIC_URL).replace(/\/+$/, '');
     const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || (process.env.MM_HTTPS === 'true' ? 'https' : 'http');
@@ -260,15 +265,31 @@ export function createApi(ctx) {
     if (!rig) return sendError(res, 404, '矿机不存在');
     const base = publicBase(req);
     const fname = `install-${safeFilename(rig.name)}.ps1`;
-    sendText(res, 200, installScript({ baseUrl: base, token: rig.token, rigId: rig.id, name: rig.name, sshPubKey: defaultSshPubKey(req) }),
+    sendText(res, 200, installScript({ baseUrl: base, token: rig.token, rigId: rig.id, name: rig.name, sshPubKey: defaultSshPubKey(req), withBom: true }),
+      'text/plain; charset=utf-8', { 'content-disposition': contentDisposition(fname) });
+  });
+
+  router.get('/api/rigs/:id/install.bat', async (req, res) => {
+    const rig = db.rigById(req.params.id);
+    if (!rig) return sendError(res, 404, '矿机不存在');
+    const base = publicBase(req);
+    const fname = `install-${safeFilename(rig.name)}.bat`;
+    sendText(res, 200, installBatScript({ baseUrl: base, token: rig.token, rigId: rig.id, name: rig.name, sshPubKey: defaultSshPubKey(req) }),
       'text/plain; charset=utf-8', { 'content-disposition': contentDisposition(fname) });
   });
 
   /** 通用 Windows 安装脚本（无需先建矿机，首次运行自动注册） */
   router.get('/api/agent/install.ps1', async (req, res) => {
     const base = publicBase(req);
-    sendText(res, 200, installScript({ baseUrl: base, sshPubKey: defaultSshPubKey(req) }),
+    sendText(res, 200, installScript({ baseUrl: base, sshPubKey: defaultSshPubKey(req), withBom: true }),
       'text/plain; charset=utf-8', { 'content-disposition': contentDisposition('install-windows-agent.ps1') });
+  });
+
+  /** 通用 Windows 双击批处理安装器（免 ExecutionPolicy 限制，自动 UAC 提权防闪退） */
+  router.get('/api/agent/install.bat', async (req, res) => {
+    const base = publicBase(req);
+    sendText(res, 200, installBatScript({ baseUrl: base, sshPubKey: defaultSshPubKey(req) }),
+      'text/plain; charset=utf-8', { 'content-disposition': contentDisposition('install-windows-agent.bat') });
   });
 
   // 批量操作
@@ -311,6 +332,10 @@ export function createApi(ctx) {
           } else if (!patched.secondaryFlightSheetId) {
             patch.secondary_flight_sheet_id = null;
             patch.secondary_coin = null;
+            patch.secondary_hashrate = null;
+            patch.secondary_miner_name = null;
+            patch.secondary_miner_state = null;
+            patch.secondary_pool_url = null;
           }
         }
         db.updateRig(id, patch);
@@ -602,6 +627,12 @@ export function createApi(ctx) {
     }
     recent.push(t);
     registerHits.set(ip, recent);
+    if (registerHits.size > 1000) {
+      for (const [k, arr] of registerHits) {
+        const keep = arr.filter((ts) => t - ts < REGISTER_WINDOW_MS);
+        if (keep.length) registerHits.set(k, keep); else registerHits.delete(k);
+      }
+    }
     const body = await readBody(req);
     const fingerprint = String(body?.fingerprint || '').trim();
     const hostname = String(body?.hostname || '').trim().slice(0, 60) || '新矿机';
@@ -615,10 +646,14 @@ export function createApi(ctx) {
       db.bindFingerprint(rig.id, fingerprint);
       db.addEvent({ level: 'info', category: 'rig', rigId: rig.id, rigName: rig.name, message: '矿机自动注册（新机器）' });
       bus.broadcast({ type: 'rig.created', rig: collector.publicRig(rig) });
-    } else {
-      db.bindFingerprint(rig.id, fingerprint);
+      return sendJson(res, 200, { rigId: rig.id, token: rig.token, name: rig.name, serverTime: now() });
     }
-    sendJson(res, 200, { rigId: rig.id, token: rig.token, name: rig.name, serverTime: now() });
+    // 已注册指纹不得凭指纹直接回吐明文密钥，防止伪造指纹窃取矿机身份
+    const callerRig = auth.rigFor(req, new URL(req.url, 'http://x'));
+    if (callerRig && callerRig.id === rig.id) {
+      return sendJson(res, 200, { rigId: rig.id, token: rig.token, name: rig.name, serverTime: now() });
+    }
+    return sendError(res, 409, '该机器指纹已注册；若需重装请在控制台重置密钥或下载专属安装脚本');
   });
 
   // 备份 / 恢复
@@ -705,7 +740,8 @@ export function createApi(ctx) {
         if (exists) continue;
         const fp = r.fingerprint && !db.rigByFingerprint(r.fingerprint) ? r.fingerprint : null;
         const fsId = r.flight_sheet_id && db.getFlightSheet(r.flight_sheet_id) ? r.flight_sheet_id : null;
-        db.createRig({
+        const secFs = r.secondary_flight_sheet_id ? db.getFlightSheet(r.secondary_flight_sheet_id) : null;
+        const created = db.createRig({
           id: r.id || null,
           token: r.token || null,
           name: String(r.name).slice(0, 60),
@@ -717,6 +753,12 @@ export function createApi(ctx) {
           maintenance: r.maintenance ? 1 : 0,
           fingerprint: fp,
         });
+        if (secFs && created?.id) {
+          db.updateRig(created.id, {
+            secondary_flight_sheet_id: secFs.id,
+            secondary_coin: r.secondary_coin || secFs.coin,
+          });
+        }
         counts.rigs++;
       }
     });
@@ -868,8 +910,10 @@ export function createApi(ctx) {
     const rec = coins()[symbol];
     if (!rec) return sendError(res, 404, '币种不存在');
     if (rec.builtin) return sendError(res, 400, '内置币种不能删除');
-    const inUse = db.listRigs().filter((r) => r.coin === symbol);
-    if (inUse.length) return sendError(res, 409, `还有 ${inUse.length} 台矿机在使用该币种，请先切换`);
+    const inUse = db.listRigs().filter((r) => r.coin === symbol || r.secondary_coin === symbol);
+    if (inUse.length) return sendError(res, 409, `还有 ${inUse.length} 台矿机（含双挖副槽位）在使用该币种，请先切换`);
+    const sheetInUse = db.listFlightSheets().filter((s) => s.coin === symbol);
+    if (sheetInUse.length) return sendError(res, 409, `还有 ${sheetInUse.length} 个飞行表在使用该币种，请先删除或修改`);
     const next = (getSettings().customCoins || []).filter((c) => c.symbol !== symbol);
     db.setSetting('customCoins', next);
     db.addEvent({ level: 'warn', category: 'config', message: `删除币种 ${symbol}` });
@@ -1050,12 +1094,13 @@ export function createApi(ctx) {
     const body = await readBody(req) || {};
     const jobId = String(body.jobId || '');
     if (jobId) {
-      db.updateJob(jobId, {
+      const changes = db.updateJob(jobId, {
         status: ['running', 'ok', 'error'].includes(body.status) ? body.status : 'running',
         progress: Math.max(0, Math.min(100, Number(body.progress) || 0)),
         message: String(body.message || '').slice(0, 500),
         ...(body.status === 'ok' || body.status === 'error' ? { done_at: now() } : {}),
-      });
+      }, rig.id);
+      if (!changes) return sendError(res, 403, '无权更新该升级任务');
       bus.broadcast({ type: 'update.progress', job: { id: jobId, rigId: rig.id, ...body } });
     }
     sendJson(res, 200, { ok: true });
@@ -1108,7 +1153,7 @@ export function createApi(ctx) {
   // ───────── 分发 ─────────
   const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/agent/register', '/api/agent/bundle', '/api/health', '/api/os/manifest']);
   // 允许用矿机密钥访问（采集端拉升级清单/回传进度/中转拉取矿工）
-  const RIG_TOKEN_PATHS = new Set(['/api/updates/feed', '/api/updates/progress', '/api/updates/download', '/api/miners/auto', '/api/agent/bundle', '/api/agent/bundle.tar.gz']);
+  const RIG_TOKEN_PATHS = new Set(['/api/updates/feed', '/api/updates/progress', '/api/updates/download', '/api/miners/auto', '/api/agent/bundle', '/api/agent/bundle.tar.gz', '/api/os/agent.tar.gz']);
 
   async function dispatch(req, res, url) {
     if (url.pathname.startsWith('/api/agent/') && !PUBLIC_PATHS.has(url.pathname)) {

@@ -1,6 +1,6 @@
 {
   "name": "web-miner-monitor",
-  "version": "1.0.0",
+  "version": "1.4.2",
   "private": true,
   "description": "轻量级 Windows 矿机监控与远程管理系统（门罗 XMR / Pearl PRL），Hive OS 风格 Web 控制台，零第三方依赖",
   "type": "module",

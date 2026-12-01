@@ -160,6 +160,7 @@ export class WsConnection extends EventEmitter {
   }
 
   _flushFragments() {
+    this.isAlive = true;
     const buf = Buffer.concat(this._frag);
     const isText = this._fragOp === OP.TEXT;
     this._frag = [];
@@ -234,7 +235,12 @@ export function attachWs(server, opts = {}) {
     for (const c of clients) {
       if (!c.isAlive) { c._destroy(new Error('heartbeat timeout')); clients.delete(c); continue; }
       c.isAlive = false;
-      c.send({ type: 'ping', t: Date.now() });
+      try {
+        c.socket.write(encodeFrame(OP.PING, Buffer.alloc(0)));
+      } catch {
+        c._destroy();
+        clients.delete(c);
+      }
     }
   }, heartbeatMs);
   timer.unref?.();

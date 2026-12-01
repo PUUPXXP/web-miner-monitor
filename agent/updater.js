@@ -11,7 +11,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { runCmd } from './proc.js';
-import { MINERS } from '../shared/miners.js';
+import { MINERS, expandGithubMirrors } from '../shared/miners.js';
 
 const IS_WIN = process.platform === 'win32';
 
@@ -118,29 +118,56 @@ export class Updater {
   async download(url, dest, { sha256 = null, onProgress = null } = {}) {
     const isExternal = /^https?:/i.test(url) && (!this.serverUrl || !url.startsWith(this.serverUrl));
     const full = /^https?:/i.test(url) ? url : this.serverUrl + url;
+    const candidates = isExternal ? expandGithubMirrors(full, process.env.MM_GITHUB_PROXY) : [full];
     const headers = { 'user-agent': 'web-miner-monitor-agent' };
     if (this.token && !isExternal) headers['x-rig-token'] = this.token;
-    const res = await fetch(full, { headers, redirect: 'follow', signal: AbortSignal.timeout(30 * 60_000) });
-    if (!res.ok) throw new Error(`下载失败 HTTP ${res.status}`);
-    const total = Number(res.headers.get('content-length') || 0);
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    const out = fs.createWriteStream(dest);
-    let got = 0;
-    let lastPct = -1;
-    const reader = res.body.getReader();
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        out.write(Buffer.from(value));
-        got += value.length;
-        if (total) {
-          const pct = Math.floor((got / total) * 100);
-          if (pct >= lastPct + 10) { lastPct = pct; onProgress?.(pct); }
+
+    const errors = [];
+    let downloaded = false;
+    for (const targetUrl of candidates) {
+      try {
+        const res = await fetch(targetUrl, { headers, redirect: 'follow', signal: AbortSignal.timeout(30 * 60_000) });
+        if (!res.ok) {
+          errors.push(`${targetUrl}: HTTP ${res.status}`);
+          continue;
         }
+        const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+        if (isExternal && ctype.includes('text/html')) {
+          errors.push(`${targetUrl}: 返回了 HTML 页面`);
+          continue;
+        }
+        const total = Number(res.headers.get('content-length') || 0);
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        const out = fs.createWriteStream(dest);
+        let got = 0;
+        let lastPct = -1;
+        const reader = res.body.getReader();
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            out.write(Buffer.from(value));
+            got += value.length;
+            if (total) {
+              const pct = Math.floor((got / total) * 100);
+              if (pct >= lastPct + 10) { lastPct = pct; onProgress?.(pct); }
+            }
+          }
+        } finally {
+          await new Promise((r) => out.end(r));
+        }
+        if (isExternal && got < 16 * 1024) {
+          errors.push(`${targetUrl}: 文件过小(${got}B)`);
+          continue;
+        }
+        downloaded = true;
+        break;
+      } catch (e) {
+        errors.push(`${targetUrl}: ${e.cause?.code || e.message}`);
       }
-    } finally {
-      await new Promise((r) => out.end(r));
+    }
+    if (!downloaded) {
+      throw new Error(`下载失败（${errors.slice(0, 3).join('; ')}）`);
     }
     if (sha256) {
       const actual = await sha256File(dest);
@@ -275,16 +302,17 @@ export class Updater {
     return { id, version, entry: entryName, path: target, previous: prev };
   }
 
-  /** 从 GitHub Releases API 查询某矿工的最新版本与下载链接（失败时回退预设直链） */
+  /** 查询某矿工的最新版本与国内镜像下载链接（优先国内预设镜像兜底，避免直连 GitHub 超时） */
   async resolveGithubLatest(minerDef) {
     const gh = minerDef?.github;
     const isWin = this.platform === 'win32';
     const pattern = isWin ? gh?.winAsset : gh?.linuxAsset;
-    if (gh?.repo && pattern) {
+    const presetUrl = isWin ? minerDef?.download : (minerDef?.downloadLinux || null);
+    if (gh?.repo && pattern && process.env.MM_DISABLE_GITHUB_API !== 'true') {
       try {
         const res = await fetch(`https://api.github.com/repos/${gh.repo}/releases/latest`, {
           headers: { accept: 'application/vnd.github+json', 'user-agent': 'web-miner-monitor-agent' },
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(4_500),
         });
         if (res.ok) {
           const rel = await res.json();
@@ -295,18 +323,21 @@ export class Updater {
             pattern.test(String(a.name || '')) &&
             !/\.(sha256|sha512|sig|asc|txt)$/i.test(String(a.name || ''))
           );
-          if (hit) return { version: ver, url: hit.browser_download_url, source: 'github-latest' };
+          if (hit) {
+            const mirrored = expandGithubMirrors(hit.browser_download_url, process.env.MM_GITHUB_PROXY)[0];
+            return { version: ver, url: mirrored, source: 'github-latest-mirror' };
+          }
         } else {
-          this.log?.warn?.(`GitHub Releases 查询 ${gh.repo} 返回 HTTP ${res.status}，尝试预设回退链接`);
+          this.log?.warn?.(`GitHub Releases 查询 ${gh.repo} 返回 HTTP ${res.status}，切换国内预设镜像源`);
         }
       } catch (e) {
-        this.log?.warn?.(`GitHub Releases 查询 ${gh.repo} 失败: ${e.message}，尝试预设回退链接`);
+        this.log?.warn?.(`GitHub Releases 查询 ${gh.repo} 不可达，切换国内预设镜像源: ${e.message}`);
       }
     }
-    if (isWin && minerDef?.download) {
-      return { version: minerDef.version || '1.0.0', url: minerDef.download, source: 'fallback' };
+    if (presetUrl) {
+      return { version: minerDef.version || '1.0.0', url: presetUrl, source: 'domestic-mirror' };
     }
-    throw new Error(`未找到矿工 ${minerDef?.id || ''} 适用于 ${this.platform} 的 GitHub 下载包`);
+    throw new Error(`未找到矿工 ${minerDef?.id || ''} 适用于 ${this.platform} 的下载包`);
   }
 
   /** 优先通过服务器中转缓存拉取矿工，仅当旧版服务器无此接口(404)时回退直连 GitHub */

@@ -150,13 +150,21 @@ const ctx = {
   seq: 0,
   lastHeartbeatAt: 0,
   lastCommandIds: new Set(),
+  manualStoppedSlots: new Set(), // 管理员手动 stop 的槽位，避免看门狗误判崩溃自动拉起
   fakeGpu: null,
 };
 
-const runner = new MinerRunner({ workDir: config.workDir, log: logger, platform });
+let secondaryRunner;
+const runner = new MinerRunner({
+  workDir: config.workDir, log: logger, platform,
+  getExcludedPids: () => [secondaryRunner?.proc?.pid, secondaryRunner?.external?.pid].filter(Boolean),
+});
 const watchdog = new Watchdog({ log: logger, runner });
-// 双挖：副矿工使用独立的进程、日志与看门狗
-const secondaryRunner = new MinerRunner({ workDir: config.workDir, log: logger, platform, logName: 'miner-secondary.log' });
+// 双挖：副矿工使用独立的进程、日志与看门狗，并排除主矿工 PID 避免同矿工双挖误杀
+secondaryRunner = new MinerRunner({
+  workDir: config.workDir, log: logger, platform, logName: 'miner-secondary.log',
+  getExcludedPids: () => [runner?.proc?.pid, runner?.external?.pid].filter(Boolean),
+});
 const secondaryWatchdog = new Watchdog({ log: logger, runner: secondaryRunner });
 const updater = new Updater({
   config,
@@ -403,6 +411,7 @@ async function execCommand(cmd) {
         for (const s of slots) {
           const info = slotInfo(s);
           if (!info.profile) continue;
+          ctx.manualStoppedSlots.delete(s);
           await ensureMinerBinary(info.profile, { bypassCooldown: true });
           const r = await info.runner.start(info.profile);
           parts.push(`${info.label}${r.already ? '已在运行' : `已启动 PID ${r.pid}`}`);
@@ -415,6 +424,7 @@ async function execCommand(cmd) {
       case 'stop': {
         const parts = [];
         for (const s of slots) {
+          ctx.manualStoppedSlots.add(s);
           const r = s === 'primary' ? runner : secondaryRunner;
           const res = await r.stop();
           parts.push(`${s === 'primary' ? '主' : '副'}矿工已停止（结束 ${res.killed} 个进程）`);
@@ -428,6 +438,7 @@ async function execCommand(cmd) {
         for (const s of slots) {
           const info = slotInfo(s);
           if (!info.profile) continue;
+          ctx.manualStoppedSlots.delete(s);
           await ensureMinerBinary(info.profile, { bypassCooldown: true });
           const r = await info.runner.restart(info.profile);
           parts.push(`${info.label}已重启 PID ${r.pid}`);
@@ -488,32 +499,47 @@ async function execCommand(cmd) {
         const pkg = cmd.payload || {};
         if (!pkg.url || !pkg.version) throw new Error('缺少升级包信息');
         const progress = makeProgress(pkg.jobId);
-        const wasRunning = runner.state === 'running' || runner.state === 'starting';
+        const wasPrimary = (runner.state === 'running' || runner.state === 'starting') && (!pkg.id || ctx.profile?.miner === pkg.id);
+        const wasSecondary = (secondaryRunner.state === 'running' || secondaryRunner.state === 'starting') && (!pkg.id || ctx.secondaryProfile?.miner === pkg.id);
         const r = await updater.installMiner(pkg, progress);
         out.output = `矿工 ${r.id} 已升级到 ${r.version}${r.previous ? `（原 ${r.previous}）` : ''}`;
-        // 升级后按当前飞行表重启矿工
-        const profile = ctx.profile;
-        if (profile) {
-          const nextExe = updater.resolveExe(profile.miner, path.basename(profile.exe));
-          if (nextExe) ctx.profile = { ...profile, exe: nextExe, version: updater.currentVersion(profile.miner) };
+        // 升级后同步刷新主/副槽位路径并重启受影响的矿工
+        if (ctx.profile && ctx.profile.miner === r.id) {
+          const nextExe = updater.resolveExe(ctx.profile.miner, path.basename(ctx.profile.exe));
+          if (nextExe) ctx.profile = { ...ctx.profile, exe: nextExe, version: updater.currentVersion(ctx.profile.miner) };
         }
-        if (wasRunning && ctx.profile) {
+        if (ctx.secondaryProfile && ctx.secondaryProfile.miner === r.id) {
+          const nextSecExe = updater.resolveExe(ctx.secondaryProfile.miner, path.basename(ctx.secondaryProfile.exe));
+          if (nextSecExe) ctx.secondaryProfile = { ...ctx.secondaryProfile, exe: nextSecExe, version: updater.currentVersion(ctx.secondaryProfile.miner) };
+        }
+        const restarted = [];
+        if (wasPrimary && ctx.profile) {
           await runner.restart(ctx.profile);
           await applyOverclock(ctx.profile);
-          out.output += '，已重启矿工';
+          restarted.push('主矿工');
         }
+        if (wasSecondary && ctx.secondaryProfile) {
+          await secondaryRunner.restart(ctx.secondaryProfile);
+          restarted.push('副矿工');
+        }
+        if (restarted.length) out.output += `，已重启${restarted.join('、')}`;
         break;
       }
       case 'rollback_miner': {
         if (!config.allowUpdate) throw new Error('本机配置禁止远程在线升级');
-        const id = String(cmd.payload?.id || ctx.profile?.miner || '');
+        const id = String(cmd.payload?.id || ctx.profile?.miner || ctx.secondaryProfile?.miner || '');
         if (!id) throw new Error('缺少矿工 id');
         const r = await updater.rollbackMiner(id);
         out.output = `矿工 ${id} 已回滚到 ${r.version}`;
-        if (ctx.profile) {
+        if (ctx.profile && ctx.profile.miner === id) {
           const exe = updater.resolveExe(id, path.basename(ctx.profile.exe));
           if (exe) ctx.profile = { ...ctx.profile, exe, version: r.version };
-          if (runner.state === 'running') await runner.restart(ctx.profile);
+          if (runner.state === 'running' || runner.state === 'starting') await runner.restart(ctx.profile);
+        }
+        if (ctx.secondaryProfile && ctx.secondaryProfile.miner === id) {
+          const exe = updater.resolveExe(id, path.basename(ctx.secondaryProfile.exe));
+          if (exe) ctx.secondaryProfile = { ...ctx.secondaryProfile, exe, version: r.version };
+          if (secondaryRunner.state === 'running' || secondaryRunner.state === 'starting') await secondaryRunner.restart(ctx.secondaryProfile);
         }
         break;
       }
@@ -569,9 +595,37 @@ async function enableWindowsSsh(pubKey = '') {
   const cleanKey = String(pubKey || '').trim().replace(/[\r\n]+/g, '');
   const ps = [
     "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
     '$svc = Get-Service -Name sshd -ErrorAction SilentlyContinue',
     'if (-not $svc) {',
-    "  Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null",
+    '  try {',
+    "    Add-WindowsCapability -Online -Name 'OpenSSH.Server~~~~0.0.1.0' -ErrorAction Stop | Out-Null",
+    '  } catch {',
+    '    $sshZip = Join-Path $env:TEMP "OpenSSH-Win64.zip"',
+    '    $sshDst = "C:\\Program Files\\OpenSSH"',
+    '    $mirrors = @(',
+    '      "https://ghfast.top/https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.1.0p1-Preview/OpenSSH-Win64.zip",',
+    '      "https://ghproxy.net/https://github.com/PowerShell/Win32-OpenSSH/releases/download/v9.8.1.0p1-Preview/OpenSSH-Win64.zip"',
+    '    )',
+    '    $dlOk = $false',
+    '    foreach ($u in $mirrors) {',
+    '      try {',
+    '        Invoke-WebRequest -Uri $u -OutFile $sshZip -UseBasicParsing -TimeoutSec 60',
+    '        if ((Test-Path $sshZip) -and ((Get-Item $sshZip).Length -gt 500000)) { $dlOk = $true; break }',
+    '      } catch {}',
+    '    }',
+    '    if (-not $dlOk) { throw "OpenSSH download failed via domestic mirrors" }',
+    '    $sshTmp = Join-Path $env:TEMP "OpenSSH-extract"',
+    '    Remove-Item -Recurse -Force $sshTmp -ErrorAction SilentlyContinue',
+    '    Expand-Archive -Path $sshZip -DestinationPath $sshTmp -Force',
+    '    New-Item -ItemType Directory -Force -Path $sshDst | Out-Null',
+    '    $sub = Get-ChildItem $sshTmp | Where-Object { $_.PSIsContainer } | Select-Object -First 1',
+    '    if ($sub) { Copy-Item -Path (Join-Path $sub.FullName "*") -Destination $sshDst -Recurse -Force }',
+    '    else { Copy-Item -Path (Join-Path $sshTmp "*") -Destination $sshDst -Recurse -Force }',
+    '    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $sshDst "install-sshd.ps1") | Out-Null',
+    '    Remove-Item -Recurse -Force $sshTmp, $sshZip -ErrorAction SilentlyContinue',
+    '  }',
     '  $svc = Get-Service -Name sshd -ErrorAction Stop',
     '}',
     "Set-Service -Name sshd -StartupType Automatic",
@@ -586,7 +640,8 @@ async function enableWindowsSsh(pubKey = '') {
     "  $ak = Join-Path $sshDir 'administrators_authorized_keys'",
     '  $existing = if (Test-Path $ak) { Get-Content -Path $ak -Raw -ErrorAction SilentlyContinue } else { "" }',
     '  if (-not $existing -or ($existing -notlike "*$key*")) {',
-    '    Add-Content -Path $ak -Value $key -Encoding UTF8',
+    '    $prefix = if ($existing -and -not $existing.EndsWith("`n")) { "`n" } else { "" }',
+    '    [System.IO.File]::AppendAllText($ak, $prefix + $key + "`n", (New-Object System.Text.UTF8Encoding($false)))',
     '  }',
     '  icacls $ak /inheritance:r /grant "Administrators:F" /grant "SYSTEM:F" | Out-Null',
     '}',
@@ -784,18 +839,27 @@ async function selfUpdate(pkg = null) {
     return '采集端已下载，正在替换并重启';
   }
 
-  // Linux（MinerOS）：用独立脚本在 agent 退出后替换文件，再由 systemd 拉起
+  // Linux（MinerOS）：用独立脚本在 agent 退出后替换文件，重启后校验存活并在失败时自动回滚
   const script = path.join(dir, 'apply-update.sh');
   const sh = `#!/bin/sh
 set -eu
 sleep 2
 DIR='${dir.replace(/'/g, "'\\''")}'
 SRC='${staged.src.replace(/'/g, "'\\''")}'
+BACKUP='${(staged.backup || '').replace(/'/g, "'\\''")}'
 cp -a "$SRC/agent/." "$DIR/agent/"
 cp -a "$SRC/shared/." "$DIR/shared/"
 [ -f "$SRC/VERSION" ] && cp "$SRC/VERSION" "$DIR/VERSION"
 rm -rf '${staged.staging.replace(/'/g, "'\\''")}'
 systemctl restart mineros-agent.service || true
+sleep 4
+if ! systemctl is-active --quiet mineros-agent.service; then
+  if [ -n "$BACKUP" ] && [ -d "$BACKUP/agent" ]; then
+    cp -a "$BACKUP/agent/." "$DIR/agent/"
+    [ -d "$BACKUP/shared" ] && cp -a "$BACKUP/shared/." "$DIR/shared/"
+    systemctl restart mineros-agent.service || true
+  fi
+fi
 `;
   fs.writeFileSync(script, sh, { mode: 0o755 });
   const child = spawn('sh', [script], { detached: true, stdio: 'ignore' });
@@ -849,7 +913,7 @@ function osDescription() {
 // ───────── 心跳 ─────────
 async function buildStats() {
   // 主/副矿工并行刷新，避免双挖时心跳耗时翻倍
-  const [sys, gpu, refresh, secRefresh] = await Promise.all([
+  let [sys, gpu, refresh, secRefresh] = await Promise.all([
     collectSystem(), readGpus(), runner.refresh(), secondaryRunner.refresh(),
   ]);
   // 首次启动时给矿工一点时间初始化（API 就绪），避免第一次上报算力为空
@@ -870,21 +934,21 @@ async function buildStats() {
   const tempMax = gpu.gpus.map((g) => num(g.temp)).filter((v) => v !== null);
   const highestTemp = tempMax.length ? Math.max(...tempMax) : null;
 
-  // 看门狗：主矿工按 GPU 温度保护；副矿工（多为 CPU）不受 GPU 过热影响
+  // 看门狗：主矿工按 GPU 温度保护；副矿工（多为 CPU）不受 GPU 过热影响；人工 stop 的槽位不自动拉起
   const [wdResult, secWdResult] = await Promise.all([
     watchdog.check({
       profile,
       minerState,
       stats: { hashrate: hash },
       tempMax: highestTemp,
-      enabled: !!(ctx.config?.enabled && !ctx.config?.maintenance && profile),
+      enabled: !!(ctx.config?.enabled && !ctx.config?.maintenance && profile && !ctx.manualStoppedSlots.has('primary')),
     }),
     secondaryWatchdog.check({
       profile: secProfile,
       minerState: secMinerState,
       stats: { hashrate: secHash },
       tempMax: null,
-      enabled: !!(secProfile && ctx.config?.enabled && !ctx.config?.maintenance),
+      enabled: !!(secProfile && ctx.config?.enabled && !ctx.config?.maintenance && !ctx.manualStoppedSlots.has('secondary')),
     }),
   ]);
   if (wdResult.action === 'stopped-hot') {

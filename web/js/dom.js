@@ -105,7 +105,9 @@ export function fmtDuration(sec) {
 }
 
 export function coinTag(coin) {
-  return h('span', { class: `badge ${coin === 'PRL' ? 'badge-accent' : 'badge-warn'}`, text: coin === 'PRL' ? 'PRL' : 'XMR' });
+  const sym = String(coin || 'XMR').toUpperCase();
+  const cls = sym === 'PRL' ? 'badge-accent' : sym === 'XMR' ? 'badge-warn' : 'badge-info';
+  return h('span', { class: `badge ${cls}`, text: sym });
 }
 
 export function statusBadge(rig) {

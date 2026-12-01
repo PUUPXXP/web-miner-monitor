@@ -185,7 +185,7 @@ export class OsImage {
     const agentDir = path.join(this.projectRoot, 'agent');
     const sharedDir = path.join(this.projectRoot, 'shared');
     const files = {};
-    const skip = /(^|\/)(agent-state\.json|config\.json|logs\/|node_modules\/|\.log$)/;
+    const skip = /(^|\/)(agent-state\.json|config\.json|logs\/|node_modules\/|\.log$|\.md$)/;
     const add = (dir, prefix) => {
       for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
         const rel = `${prefix}${f.name}`;

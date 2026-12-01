@@ -44,19 +44,34 @@ export class Auth {
   checkRate(ip) {
     const f = this.failures.get(ip);
     if (!f) return { ok: true };
-    if (f.until && f.until > now()) {
-      return { ok: false, retryAfter: Math.ceil((f.until - now()) / 1000) };
+    const t = now();
+    if (f.until && f.until > t) {
+      return { ok: false, retryAfter: Math.ceil((f.until - t) / 1000) };
+    }
+    if (f.until && f.until <= t) {
+      this.failures.delete(ip);
     }
     return { ok: true };
   }
   recordFailure(ip) {
-    const f = this.failures.get(ip) || { count: 0, first: now(), until: 0 };
+    const t = now();
+    const WINDOW = 5 * 60_000;
+    let f = this.failures.get(ip);
+    if (!f || (f.until && f.until <= t) || (!f.until && t - f.first > WINDOW)) {
+      f = { count: 0, first: t, until: 0 };
+    }
     f.count += 1;
     if (f.count >= 10) {
-      f.until = now() + 5 * 60_000;
+      f.until = t + WINDOW;
       f.count = 0;
     }
     this.failures.set(ip, f);
+    // 防止高并发伪造 IP 导致 Map 无限增长
+    if (this.failures.size > 2000) {
+      for (const [k, v] of this.failures) {
+        if ((v.until && v.until <= t) || (!v.until && t - v.first > WINDOW)) this.failures.delete(k);
+      }
+    }
   }
   clearFailures(ip) { this.failures.delete(ip); }
 

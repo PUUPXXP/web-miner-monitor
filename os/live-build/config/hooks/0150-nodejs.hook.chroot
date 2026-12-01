@@ -9,7 +9,7 @@ echo ">>> Node.js hook"
 NODE_VERSION="${NODE_VERSION:-v24.11.0}"
 ARCH="linux-x64"
 TARBALL="node-${NODE_VERSION}-${ARCH}.tar.xz"
-URL="https://nodejs.org/dist/${NODE_VERSION}/${TARBALL}"
+MIRRORS="https://cdn.npmmirror.com/binaries/node https://mirrors.aliyun.com/nodejs-release https://mirrors.tuna.tsinghua.edu.cn/nodejs-release https://mirrors.ustc.edu.cn/node"
 
 if [ -x /opt/mineros/node/bin/node ]; then
   echo "Node 已存在: $(/opt/mineros/node/bin/node --version)"
@@ -19,11 +19,15 @@ fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-echo "下载 $URL"
-for i in 1 2 3; do
-  if curl -fsSL --retry 2 --connect-timeout 20 "$URL" -o "$TMP/$TARBALL"; then break; fi
-  echo "重试 $i ..."
-  sleep 3
+USED_BASE=""
+for BASE in $MIRRORS; do
+  URL="${BASE}/${NODE_VERSION}/${TARBALL}"
+  echo "下载 $URL"
+  if curl -fsSL --retry 2 --connect-timeout 15 "$URL" -o "$TMP/$TARBALL"; then
+    USED_BASE="$BASE"
+    break
+  fi
+  echo "镜像不可达，切换下一个 ..."
 done
 
 if [ ! -s "$TMP/$TARBALL" ]; then
@@ -31,8 +35,9 @@ if [ ! -s "$TMP/$TARBALL" ]; then
   exit 1
 fi
 
-# 校验 sha256（官方 SHASUMS256.txt）
-if curl -fsSL --connect-timeout 15 "https://nodejs.org/dist/${NODE_VERSION}/SHASUMS256.txt" -o "$TMP/SHASUMS256.txt" 2>/dev/null; then
+# 校验 sha256（优先使用命中的国内镜像 SHASUMS256.txt）
+SHA_BASE="${USED_BASE:-https://cdn.npmmirror.com/binaries/node}"
+if curl -fsSL --connect-timeout 15 "${SHA_BASE}/${NODE_VERSION}/SHASUMS256.txt" -o "$TMP/SHASUMS256.txt" 2>/dev/null; then
   EXPECTED="$(grep " $TARBALL\$" "$TMP/SHASUMS256.txt" | awk '{print $1}')"
   ACTUAL="$(sha256sum "$TMP/$TARBALL" | awk '{print $1}')"
   if [ -n "$EXPECTED" ] && [ "$EXPECTED" != "$ACTUAL" ]; then

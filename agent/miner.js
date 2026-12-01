@@ -282,11 +282,12 @@ function parseLog(file) {
 }
 
 export class MinerRunner {
-  constructor({ workDir, log, platform, logName = 'miner.log' }) {
+  constructor({ workDir, log, platform, logName = 'miner.log', getExcludedPids = null }) {
     this.workDir = workDir;
     this.log = log;
     this.platform = platform; // 平台能力（Windows/Linux）
     this.logName = logName;   // 主/副矿工各写独立日志，便于双挖排查
+    this.getExcludedPids = getExcludedPids; // 双挖时排除另一槽位持有的 PID，防止误认并反杀
     this.proc = null;
     this.state = 'stopped';
     this.profile = null;
@@ -479,8 +480,10 @@ export class MinerRunner {
   }
 
   async findExternal() {
-    if (this.platform?.findProcessByExe) return this.platform.findProcessByExe(this.profile?.exe);
-    return findMinerProcess(this.profile);
+    const excludePids = typeof this.getExcludedPids === 'function' ? this.getExcludedPids() : [];
+    const opts = { excludePids, apiPort: this.profile?.apiPort || null };
+    if (this.platform?.findProcessByExe) return this.platform.findProcessByExe(this.profile?.exe, opts);
+    return findMinerProcess(this.profile, opts);
   }
 }
 
@@ -491,14 +494,17 @@ async function isAlive(pid) {
   return new RegExp(`"${pid}"`).test(r.stdout);
 }
 
-async function findMinerProcess(profile) {
+async function findMinerProcess(profile, { excludePids = [] } = {}) {
   if (!profile?.exe) return null;
-  const name = path.basename(profile.exe).toLowerCase();
+  const name = path.basename(profile.exe).toLowerCase().replace(/\.exe$/i, '').replace(/'/g, "''");
+  const excluded = new Set((excludePids || []).map(Number).filter(Boolean));
   const res = await runCmd('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
-    `Get-Process -Name '${name.replace(/\.exe$/i, '')}' -ErrorAction SilentlyContinue | Select-Object -First 1 Id,StartTime | ConvertTo-Json -Compress`], { timeout: 8000 });
+    `Get-Process -Name '${name}' -ErrorAction SilentlyContinue | Select-Object Id,StartTime | ConvertTo-Json -Compress`], { timeout: 8000 });
   if (!res.ok || !res.stdout.trim()) return null;
   try {
-    const j = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
+    const raw = JSON.parse(res.stdout.trim().split(/\r?\n/).pop());
+    const list = (Array.isArray(raw) ? raw : [raw]).filter((j) => j?.Id && !excluded.has(Number(j.Id)));
+    const j = list[0];
     if (!j?.Id) return null;
     return { pid: j.Id, startedAt: j.StartTime ? Date.parse(j.StartTime) : null };
   } catch {

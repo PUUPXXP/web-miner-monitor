@@ -403,13 +403,14 @@ export function RigPage(root, { params }) {
     const wrap = h('div', { class: 'card' });
     wrap.appendChild(h('div', { class: 'card-title' }, '安装 / 重新部署采集端'));
     wrap.appendChild(h('p', { class: 'muted', style: { fontSize: '13px' } },
-      '在矿机上以管理员身份打开 PowerShell，执行下面的命令。脚本会自动下载采集端、写入配置并注册开机自启计划任务。'));
+      '推荐直接下载 .bat 双击运行（自动提权、走国内镜像、报错停窗不闪退）；也可下载 .ps1 右键运行或在管理员 PowerShell 中粘贴执行。'));
     const pre = h('div', { class: 'logview', style: { maxHeight: '340px' } }, '加载中…');
     wrap.appendChild(pre);
     wrap.appendChild(h('div', { class: 'btn-row mt-14' },
+      h('a', { class: 'btn btn-primary', href: `/api/rigs/${rig.id}/install.bat`, download: '' }, '⬇ 下载 .bat（推荐双击）'),
+      h('a', { class: 'btn', href: `/api/rigs/${rig.id}/install`, download: '' }, '⬇ 下载 .ps1'),
       h('button', { class: 'btn', onclick: () => { navigator.clipboard?.writeText(pre.textContent); toast('已复制', 'ok'); } }, '复制命令'),
-      h('a', { class: 'btn', href: `/api/rigs/${rig.id}/install`, download: '' }, '下载 .ps1'),
-      h('button', { class: 'btn btn-primary', onclick: () => cmd('update_agent') }, '远程更新采集端'),
+      h('button', { class: 'btn', onclick: () => cmd('update_agent') }, '远程更新采集端'),
     ));
     setTimeout(async () => {
       try {

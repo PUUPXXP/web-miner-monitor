@@ -31,10 +31,14 @@ done
 [ -f "$DATA_DIR/monitor.sqlite" ] || { echo "找不到数据库: $DATA_DIR/monitor.sqlite"; exit 1; }
 [ "${#NEW_PASS}" -ge 8 ] || { echo "密码太短（至少 8 位）"; exit 1; }
 
+APP_USER="${MM_APP_USER:-minermon}"
+
 echo "==> 停服务（避免 SQLite 写入冲突）"
 systemctl stop web-miner-monitor 2>/dev/null || true
+# 无论脚本成功或失败，退出前都确保拉起服务避免生产停服
+trap 'systemctl start web-miner-monitor 2>/dev/null || true' EXIT
 
-echo "==> 更新密码（复用应用自己的 scrypt 实现）"
+echo "==> 更新密码（复用应用自己的 scrypt 实现并吊销旧会话）"
 NEW_PASS="$NEW_PASS" USER_NAME="$USER_NAME" APP_DIR="$APP_DIR" DATA_DIR="$DATA_DIR" \
 node --input-type=module <<'EOF'
 import { DatabaseSync } from 'node:sqlite';
@@ -50,11 +54,18 @@ if (!row) {
   process.exit(2);
 }
 db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hashPassword(NEW_PASS), row.id);
-console.log(`    已更新用户 ${row.username}`);
+db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.id);
+console.log(`    已更新用户 ${row.username} 并吊销全部旧会话`);
 db.close();
 EOF
 
+# 修复以 root 打开 SQLite 可能产生的 WAL/SHM 文件属主，避免 minermon 启动后只读报错
+if id "$APP_USER" >/dev/null 2>&1; then
+  chown "$APP_USER:$APP_USER" "$DATA_DIR"/monitor.sqlite* 2>/dev/null || true
+fi
+
 echo "==> 启动服务"
+trap - EXIT
 systemctl start web-miner-monitor
 PORT=$(grep '^MM_PORT=' /etc/web-miner-monitor.env 2>/dev/null | cut -d= -f2)
 PORT=${PORT:-32001}

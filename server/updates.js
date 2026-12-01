@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { now } from '../shared/util.js';
-import { MINERS } from '../shared/miners.js';
+import { MINERS, expandGithubMirrors, unwrapGithubUrl } from '../shared/miners.js';
 
 const PLATFORMS = ['win32', 'linux', 'any'];
 const KINDS = ['agent', 'miner', 'system'];
@@ -210,21 +210,29 @@ export class UpdateCenter {
       const rel = await this._resolveGithubRelease(def, plat);
       const tmpFile = path.join(os.tmpdir(), `mm-miner-${id}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
       try {
-        const { usedMirror } = await this._downloadViaMirrors(rel.url, tmpFile);
-        const originalName = path.basename(new URL(rel.url).pathname) || `${id}-${rel.version}.zip`;
+        const rawPathname = new URL(unwrapGithubUrl(rel.url)).pathname;
+        const originalName = path.basename(rawPathname) || `${id}-${rel.version}.zip`;
+        const expectedSha = rel.sha256 || (rel.checksumUrl ? await this._fetchOfficialSha256(rel.checksumUrl, originalName) : null);
+        const { usedMirror } = await this._downloadViaMirrors(rel.url, tmpFile, { expectedSha });
+        if (usedMirror && !expectedSha) {
+          if (process.env.MM_STRICT_MINER_SHA256 === 'true') {
+            throw new Error(`严格校验模式已开启，拒绝缓存无官方 SHA-256 校验的镜像包（${id} v${rel.version}）`);
+          }
+          this.log?.warn?.(`安全提示：矿工 ${id} v${rel.version} 经第三方镜像下载且上游未提供 SHA256SUMS，建议人工上传校验包或设置 MM_STRICT_MINER_SHA256=true`);
+        }
         await this.saveUpload({
           kind: 'miner',
           id,
           version: rel.version,
           platform: plat,
-          notes: `server-cached (${rel.source}${usedMirror ? ', mirror' : ''})`,
+          notes: `server-cached (${rel.source}${usedMirror ? ', mirror' : ', direct'}${expectedSha ? ', sha256-verified' : ''})`,
           file: tmpFile,
           originalName,
         });
         const saved = this.find('miner', id, rel.version, plat);
         if (!saved) throw new Error('缓存入库后未找到包记录');
         await this.ensureSha(saved);
-        this.log?.info?.(`服务端已缓存矿工 ${id} v${rel.version} (${plat})`);
+        this.log?.info?.(`服务端已缓存矿工 ${id} v${rel.version} (${plat})${expectedSha ? ' [SHA-256 已验]' : ''}`);
         return { cached: false, item: saved };
       } finally {
         try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
@@ -238,11 +246,12 @@ export class UpdateCenter {
     const gh = def.github;
     const isWin = platform === 'win32';
     const pattern = isWin ? gh?.winAsset : gh?.linuxAsset;
-    if (gh?.repo && pattern) {
+    const presetUrl = isWin ? def.download : (def.downloadLinux || null);
+    if (gh?.repo && pattern && process.env.MM_DISABLE_GITHUB_API !== 'true') {
       try {
         const res = await fetch(`https://api.github.com/repos/${gh.repo}/releases/latest`, {
           headers: { accept: 'application/vnd.github+json', 'user-agent': 'web-miner-monitor-server' },
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.timeout(4_500),
         });
         if (res.ok) {
           const j = await res.json();
@@ -253,39 +262,75 @@ export class UpdateCenter {
             pattern.test(String(a.name || '')) &&
             !/\.(sha256|sha512|sig|asc|txt)$/i.test(String(a.name || ''))
           );
-          if (asset) return { version, url: asset.browser_download_url, source: 'github-latest' };
+          if (asset) {
+            const checksumAsset = assets.find((a) =>
+              a?.browser_download_url &&
+              (String(a.name || '').toLowerCase() === `${String(asset.name).toLowerCase()}.sha256` ||
+               /^(sha256sums|checksums?)(\.txt)?$/i.test(String(a.name || '')))
+            );
+            const apiDigest = typeof asset.digest === 'string' && asset.digest.startsWith('sha256:')
+              ? asset.digest.slice(7).toLowerCase()
+              : null;
+            return {
+              version,
+              url: asset.browser_download_url,
+              source: 'github-latest',
+              sha256: apiDigest,
+              checksumUrl: checksumAsset?.browser_download_url || null,
+            };
+          }
         }
       } catch (e) {
-        this.log?.warn?.(`查询 GitHub Releases ${gh.repo} 失败: ${e.message}`);
+        this.log?.warn?.(`查询 GitHub Releases ${gh.repo} 超时/不可达，切换国内预设镜像源: ${e.message}`);
       }
     }
-    if (isWin && def.download) {
-      return { version: def.version || '1.0.0', url: def.download, source: 'fallback' };
+    if (presetUrl) {
+      return { version: def.version || '1.0.0', url: presetUrl, source: 'domestic-mirror', sha256: null, checksumUrl: null };
     }
     throw new Error(`未找到矿工 ${def.id} 适用于 ${platform} 的发布包`);
   }
 
-  async _downloadViaMirrors(rawUrl, dest) {
-    const custom = String(process.env.MM_GITHUB_PROXY || '').replace(/\/+$/, '');
-    const prefixes = [
-      ...(custom ? [custom] : []),
-      'https://ghfast.top',
-      'https://gh-proxy.com',
-      'https://mirror.ghproxy.com',
-      '',
-    ];
+  /** 直接从 GitHub 拉取官方 SHA256SUMS / .sha256 并提取目标文件的 64 位哈希（不经第三方镜像） */
+  async _fetchOfficialSha256(checksumUrl, fileName) {
+    try {
+      const res = await fetch(checksumUrl, {
+        headers: { 'user-agent': 'web-miner-monitor-server' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!res.ok) return null;
+      const text = await res.text();
+      const target = String(fileName || '').toLowerCase();
+      for (const line of text.split(/\r?\n/)) {
+        const m = line.trim().match(/^([0-9a-f]{64})\s+\*?(.+)$/i);
+        if (m && path.basename(m[2].trim()).toLowerCase() === target) return m[1].toLowerCase();
+      }
+      const solo = text.trim().match(/^([0-9a-f]{64})$/i);
+      return solo ? solo[1].toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async _downloadViaMirrors(rawUrl, dest, { expectedSha = null } = {}) {
+    const rawDirect = unwrapGithubUrl(rawUrl);
+    const expanded = expandGithubMirrors(rawUrl, process.env.MM_GITHUB_PROXY);
+    // 无官方哈希可验且未指定自定义代理时，优先直连 GitHub 降低镜像投毒面
+    const candidates = !expectedSha && !process.env.MM_GITHUB_PROXY
+      ? [rawDirect, ...expanded.filter((u) => u !== rawDirect)]
+      : expanded;
     const errors = [];
-    for (const prefix of prefixes) {
-      const url = prefix ? `${prefix}/${rawUrl}` : rawUrl;
+    for (const url of candidates) {
+      const label = url === rawDirect ? 'direct' : new URL(url).origin;
       try {
         const res = await fetch(url, {
           headers: { 'user-agent': 'web-miner-monitor-server' },
           redirect: 'follow',
           signal: AbortSignal.timeout(90_000),
         });
-        if (!res.ok) { errors.push(`${prefix || 'direct'}: HTTP ${res.status}`); continue; }
+        if (!res.ok) { errors.push(`${label}: HTTP ${res.status}`); continue; }
         const ctype = String(res.headers.get('content-type') || '').toLowerCase();
-        if (ctype.includes('text/html')) { errors.push(`${prefix || 'direct'}: HTML 响应`); continue; }
+        if (ctype.includes('text/html')) { errors.push(`${label}: HTML 响应`); continue; }
         const out = fs.createWriteStream(dest);
         const reader = res.body.getReader();
         let total = 0;
@@ -300,16 +345,23 @@ export class UpdateCenter {
           await new Promise((r) => out.end(r));
         }
         // 校验文件体积与压缩包魔数（ZIP=PK / GZIP=1f 8b / XZ=fd 37）
-        if (total < 32 * 1024) { errors.push(`${prefix || 'direct'}: 文件过小(${total}B)`); continue; }
+        if (total < 32 * 1024) { errors.push(`${label}: 文件过小(${total}B)`); continue; }
         const fd = fs.openSync(dest, 'r');
         const head = Buffer.alloc(4);
         fs.readSync(fd, head, 0, 4, 0);
         fs.closeSync(fd);
         const okMagic = (head[0] === 0x50 && head[1] === 0x4b) || (head[0] === 0x1f && head[1] === 0x8b) || (head[0] === 0xfd && head[1] === 0x37);
-        if (!okMagic) { errors.push(`${prefix || 'direct'}: 非有效压缩包`); continue; }
-        return { usedMirror: !!prefix, size: total };
+        if (!okMagic) { errors.push(`${label}: 非有效压缩包`); continue; }
+        if (expectedSha) {
+          const actual = await sha256File(dest);
+          if (actual.toLowerCase() !== expectedSha.toLowerCase()) {
+            errors.push(`${label}: SHA-256 校验不匹配（疑似镜像被篡改）`);
+            continue;
+          }
+        }
+        return { usedMirror: url !== rawDirect, size: total };
       } catch (e) {
-        errors.push(`${prefix || 'direct'}: ${e.cause?.code || e.message}`);
+        errors.push(`${label}: ${e.cause?.code || e.message}`);
       }
     }
     throw new Error(`服务端拉取矿工失败（${errors.slice(0, 4).join('; ')}）`);

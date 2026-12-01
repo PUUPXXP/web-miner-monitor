@@ -61,11 +61,12 @@ if [ "$UNINSTALL" = "1" ]; then
 fi
 
 # ---------- 1. 检查 Node ----------
-command -v node >/dev/null || { echo "缺少 Node.js（需要 >= 22.5）：apt install -y nodejs 或 https://nodejs.org"; exit 1; }
+command -v node >/dev/null || { echo "缺少 Node.js（需要 >= 22.5）：apt install -y nodejs 或国内镜像 https://npmmirror.com/mirrors/node/"; exit 1; }
 NODE_VER=$(node -p "process.versions.node")
 NODE_MAJOR=$(node -p "process.versions.node.split('.')[0]")
-if [ "$NODE_MAJOR" -lt 22 ]; then
-  echo "Node.js 版本过低：$NODE_VER，需要 >= 22.5"
+NODE_MINOR=$(node -p "process.versions.node.split('.')[1]")
+if [ "$NODE_MAJOR" -lt 22 ] || { [ "$NODE_MAJOR" -eq 22 ] && [ "$NODE_MINOR" -lt 5 ]; }; then
+  echo "Node.js 版本过低：$NODE_VER，需要 >= 22.5（node:sqlite 依赖）"
   exit 1
 fi
 echo "==> Node.js $NODE_VER"
@@ -93,19 +94,25 @@ tar -cf - -C "$SRC_DIR" \
 chown -R "$APP_USER:$APP_USER" "$APP_DIR"
 chmod +x "$APP_DIR"/os/build/*.sh 2>/dev/null || true
 
-# ---------- 4. 密码 ----------
-if [ -z "$ADMIN_PASS" ]; then
-  ADMIN_PASS=$(head -c 32 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 16)
-  echo "==> 已生成管理员密码：$ADMIN_PASS"
-fi
-if [ -z "$PUBLIC_URL" ]; then
-  IP=$(hostname -I 2>/dev/null | awk '{print $1}')
-  PUBLIC_URL="http://${IP:-127.0.0.1}:$PORT"
-fi
-
-# ---------- 5. 环境文件 ----------
-umask 077
-cat > "$ENV_FILE" <<EOF
+# ---------- 4. 密码与环境文件（幂等：已有 .env 时保留自定义环境变量） ----------
+if [ -f "$ENV_FILE" ]; then
+  echo "==> 检测到已有 $ENV_FILE，保留现有配置（如需重置密码请用 deploy/reset-password.sh）"
+  EXISTING_PORT=$(grep '^MM_PORT=' "$ENV_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+  [ -n "$EXISTING_PORT" ] && PORT="$EXISTING_PORT"
+  EXISTING_URL=$(grep '^MM_PUBLIC_URL=' "$ENV_FILE" 2>/dev/null | tail -n1 | cut -d= -f2 || true)
+  [ -n "$EXISTING_URL" ] && PUBLIC_URL="$EXISTING_URL"
+  ADMIN_PASS="(沿用已有配置)"
+else
+  if [ -z "$ADMIN_PASS" ]; then
+    ADMIN_PASS=$(head -c 32 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 16)
+    echo "==> 已生成管理员密码：$ADMIN_PASS"
+  fi
+  if [ -z "$PUBLIC_URL" ]; then
+    IP=$(hostname -I 2>/dev/null | awk '{print $1}')
+    PUBLIC_URL="http://${IP:-127.0.0.1}:$PORT"
+  fi
+  umask 077
+  cat > "$ENV_FILE" <<EOF
 MM_PORT=$PORT
 MM_HOST=0.0.0.0
 MM_ADMIN_USER=$ADMIN_USER
@@ -115,8 +122,9 @@ MM_LOG_DIR=$DATA_DIR/logs
 MM_PUBLIC_URL=$PUBLIC_URL
 MM_AGENT_AUTO_REGISTER=true
 EOF
-chmod 600 "$ENV_FILE"
-echo "==> 写入 $ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  echo "==> 写入 $ENV_FILE"
+fi
 
 # ---------- 6. systemd ----------
 cat > "$UNIT" <<EOF
@@ -137,7 +145,7 @@ RestartSec=3
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=web-miner-monitor
-NoNewPrivileges=true
+NoNewPrivileges=$([ "$WITH_BUILD" = "1" ] && echo false || echo true)
 PrivateTmp=true
 LimitNOFILE=65535
 

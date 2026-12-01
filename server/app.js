@@ -15,9 +15,10 @@ import { NetworkStats } from './network.js';
 import { createApi } from './api.js';
 import { serveStatic, sendJson, sendError } from './http.js';
 import { now, hashPassword } from '../shared/util.js';
+import { SERVER_VERSION } from '../shared/version.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const VERSION = '1.0.0';
+const VERSION = SERVER_VERSION;
 
 // ───────── 日志 ─────────
 const LOG_DIR = process.env.MM_LOG_DIR || path.join(ROOT, 'data', 'logs');
@@ -73,12 +74,12 @@ const initialPassword = cfg.adminPassword || crypto.randomBytes(9).toString('bas
 const admin = db.ensureAdmin(cfg.adminUser, initialPassword);
 if (admin.created) {
   const file = path.join(cfg.dataDir, '初始管理员密码.txt');
-  fs.writeFileSync(file, `用户名: ${cfg.adminUser}\n密码: ${initialPassword}\n\n请登录后立即在「设置」中修改密码，并删除本文件。\n`, 'utf8');
+  fs.writeFileSync(file, `用户名: ${cfg.adminUser}\n密码: ${initialPassword}\n\n请登录后立即在「设置」中修改密码，并删除本文件。\n`, { encoding: 'utf8', mode: 0o600 });
+  try { fs.chmodSync(file, 0o600); } catch { /* ignore on Windows */ }
   logLine('info', '════════════════════════════════════════════');
   logLine('info', ' 首次启动，已创建管理员账号');
   logLine('info', `   用户名: ${cfg.adminUser}`);
-  logLine('info', `   密  码: ${initialPassword}`);
-  logLine('info', `   已写入: ${file}`);
+  logLine('info', `   初始密码已写入受限文件(0600): ${file}`);
   logLine('info', '════════════════════════════════════════════');
 }
 
@@ -191,7 +192,6 @@ function every(ms, fn, label) {
 
 every(5_000, () => {
   collector.tick();
-  db.expireStaleCommands(90_000);
 }, 'collector-tick');
 
 // 每 5 分钟：机器/币种聚合 + 清理
@@ -200,8 +200,11 @@ every(5 * 60_000, () => {
   history.rollupCoins(Math.floor(now() / 300_000) * 300_000);
 }, 'rollup');
 
-// 每小时：保留策略
-every(3600_000, () => history.purge(), 'purge');
+// 每小时：保留策略与长期无回执命令清理（默认 30 天）
+every(3600_000, () => {
+  history.purge();
+  db.expireStaleCommands();
+}, 'purge');
 
 // 行情：启动即拉取，之后 5 分钟
 network.refresh(true).catch(() => {});

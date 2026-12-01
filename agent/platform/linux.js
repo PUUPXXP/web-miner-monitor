@@ -45,21 +45,34 @@ export function createPlatform() {
       return state !== 'Z';
     },
 
-    async findProcessByExe(exePath) {
+    async findProcessByExe(exePath, { excludePids = [], apiPort = null } = {}) {
       if (!exePath) return null;
       const base = path.basename(exePath);
+      const excluded = new Set((excludePids || []).map(Number).filter(Boolean));
+      const portRe = apiPort
+        ? new RegExp(`(?:--http-port|--api-port|--api_listen|--api)\\s*[=:]?\\s*(?:127\\.0\\.0\\.1:)?${Number(apiPort)}(?:\\s|$)`, 'i')
+        : null;
+      let fallback = null;
       for (const pidDir of readDir(PROC_ROOT())) {
         if (!/^\d+$/.test(pidDir)) continue;
+        const pid = Number(pidDir);
+        if (excluded.has(pid)) continue;
         const cmd = readFile(`${PROC_ROOT()}/${pidDir}/cmdline`, '').split('\0').filter(Boolean);
         if (!cmd.length) continue;
         if (path.basename(cmd[0]) === base || cmd.some((c) => path.basename(c) === base)) {
           const stat = readFile(`${PROC_ROOT()}/${pidDir}/stat`, '');
           const startTicks = Number(stat.split(') ')[1]?.split(' ')[19]);
           const startedAt = Number.isFinite(startTicks) ? Math.round(startTicks / 100) * 10 : null;
-          return { pid: Number(pidDir), startedAt };
+          const item = { pid, startedAt };
+          if (portRe) {
+            if (portRe.test(cmd.join(' '))) return item;
+            if (!fallback) fallback = item;
+          } else {
+            return item;
+          }
         }
       }
-      return null;
+      return excluded.size && portRe ? null : fallback;
     },
 
     async detectMiners() {

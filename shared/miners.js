@@ -3,6 +3,48 @@
 // 主流矿工是 PeakMiner / SRBMiner-MULTI / bzMiner / OneZeroMiner / WildRig，lolMiner 不支持 Pearl。
 // 这里只描述"某种矿工怎么启动、去哪里读数据"，不绑定具体路径（路径由飞行表配置）。
 
+/** Node.js 国内镜像源列表（淘宝 npmmirror / 阿里云 / 清华 TUNA / 华为云 / 中科大） */
+export const NODE_MIRRORS = [
+  'https://cdn.npmmirror.com/binaries/node',
+  'https://mirrors.aliyun.com/nodejs-release',
+  'https://mirrors.tuna.tsinghua.edu.cn/nodejs-release',
+  'https://mirrors.huaweicloud.com/nodejs',
+  'https://mirrors.ustc.edu.cn/node',
+];
+
+/** GitHub Release 国内加速镜像前缀列表 */
+export const GITHUB_MIRRORS = [
+  'https://ghfast.top',
+  'https://ghproxy.net',
+];
+
+/** 剥离可能已包裹的 GitHub 镜像前缀，还原标准 github.com 链接 */
+export function unwrapGithubUrl(url) {
+  const s = String(url || '').trim();
+  const m = s.match(/^https?:\/\/[^/]+\/(https?:\/\/(?:github\.com|raw\.githubusercontent\.com|objects\.githubusercontent\.com)\/.*)$/i);
+  return m ? m[1] : s;
+}
+
+/** 将 GitHub 下载链接展开为「自定义代理 -> 国内镜像列表 -> 原始直链兜底」候选数组 */
+export function expandGithubMirrors(url, customProxy = '') {
+  const raw = unwrapGithubUrl(url);
+  if (!/^https?:\/\/(?:github\.com|raw\.githubusercontent\.com)\//i.test(raw)) return [sOrRaw(url)];
+  const custom = String(customProxy || '').trim().replace(/\/+$/, '');
+  const prefixes = [
+    ...(custom ? [custom] : []),
+    ...GITHUB_MIRRORS,
+  ];
+  const out = [];
+  for (const p of prefixes) {
+    const u = `${p}/${raw}`;
+    if (!out.includes(u)) out.push(u);
+  }
+  if (!out.includes(raw)) out.push(raw);
+  return out;
+}
+
+function sOrRaw(u) { return String(u || '').trim(); }
+
 export const COINS = {
   XMR: {
     symbol: 'XMR',
@@ -56,7 +98,8 @@ export const MINERS = {
     api: { kind: 'http', port: 3333, path: '/2/summary' },
     version: '6.26.0',
     github: { repo: 'xmrig/xmrig', winAsset: /windows-x64\.zip$/i, linuxAsset: /linux-static-x64\.tar\.gz$/i },
-    download: 'https://github.com/xmrig/xmrig/releases/download/v6.26.0/xmrig-6.26.0-windows-x64.zip',
+    download: 'https://ghfast.top/https://github.com/xmrig/xmrig/releases/download/v6.26.0/xmrig-6.26.0-windows-x64.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/xmrig/xmrig/releases/download/v6.26.0/xmrig-6.26.0-linux-static-x64.tar.gz',
     buildArgs(p) {
       const args = ['-o', p.poolUrl];
       if (p.poolUser) args.push('-u', p.poolUser);
@@ -84,7 +127,8 @@ export const MINERS = {
     api: { kind: 'http', port: 21550, path: '/' },
     version: '3.8.9',
     github: { repo: 'doktor83/SRBMiner-Multi', winAsset: /win64\.zip$/i, linuxAsset: /linux\.tar\.gz$/i },
-    download: 'https://github.com/doktor83/SRBMiner-Multi/releases/download/3.8.9/SRBMiner-Multi-3-8-9-win64.zip',
+    download: 'https://ghfast.top/https://github.com/doktor83/SRBMiner-Multi/releases/download/3.8.9/SRBMiner-Multi-3-8-9-win64.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/doktor83/SRBMiner-Multi/releases/download/3.8.9/SRBMiner-Multi-3-8-9-Linux.tar.gz',
     buildArgs(p) {
       const args = [];
       if (p.coin === 'XMR') args.push('--disable-gpu');
@@ -108,7 +152,10 @@ export const MINERS = {
     family: 'teamredminer',
     coins: ['XMR'],
     api: { kind: 'http', port: 4028, path: '/' },
+    version: '0.10.21',
     github: { repo: 'todxx/teamredminer', winAsset: /win\.zip$/i, linuxAsset: /linux\.tgz$/i },
+    download: 'https://ghfast.top/https://github.com/todxx/teamredminer/releases/download/v0.10.21/teamredminer-v0.10.21-win.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/todxx/teamredminer/releases/download/v0.10.21/teamredminer-v0.10.21-linux.tgz',
     buildArgs(p) {
       const args = ['-a', p.algo || 'rx/0', '-o', p.poolUrl];
       if (p.poolUser) args.push('-u', p.poolUser);
@@ -132,8 +179,9 @@ export const MINERS = {
     coins: ['PRL'],
     api: { kind: 'http', port: 4068, path: '/summary' },
     version: '2.20.9',
-    github: { repo: 'peakminer/peakminer', winAsset: /windows-x86_64\.zip$/i, linuxAsset: /linux-x86_64\.tar\.gz$/i },
-    download: 'https://github.com/peakminer/peakminer/releases/download/v2.20.9/peakminer-2.20.9-windows-x86_64.zip',
+    github: { repo: 'peakminer/peakminer', winAsset: /windows-x86_64\.zip$/i, linuxAsset: /(?:linux-x86_64\.tar\.gz|^peakminer-[\d.]+\.tar\.gz)$/i },
+    download: 'https://ghfast.top/https://github.com/peakminer/peakminer/releases/download/v2.20.9/peakminer-2.20.9-windows-x86_64.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/peakminer/peakminer/releases/download/v2.20.9/peakminer-2.20.9.tar.gz',
     buildArgs(p) {
       // PeakMiner：TLS 由 URL 前缀决定（stratum+ssl://），没有 --tls 参数
       const url = p.tls && !/^(stratum\+ssl|stratum\+tls):\/\//i.test(p.poolUrl || '')
@@ -161,7 +209,8 @@ export const MINERS = {
     api: { kind: 'http', port: 4014, path: '/api/snapshot' },
     version: '100.81',
     github: { repo: 'bzminer/bzminer', winAsset: /windows\.zip$/i, linuxAsset: /linux\.tar\.gz$/i },
-    download: 'https://github.com/bzminer/bzminer/releases/download/v100.81/bzminer_v100.81_windows.zip',
+    download: 'https://ghfast.top/https://github.com/bzminer/bzminer/releases/download/v100.81/bzminer_v100.81_windows.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/bzminer/bzminer/releases/download/v100.81/bzminer_v100.81_linux.tar.gz',
     buildArgs(p) {
       const algo = p.algo || (p.coin === 'PRL' ? 'pearl' : 'randomx');
       const args = ['-a', algo, '-p', p.poolUrl];
@@ -185,7 +234,8 @@ export const MINERS = {
     api: { kind: 'http', port: 3001, path: '/summary' },
     version: '1.8.6',
     github: { repo: 'OneZeroMiner/onezerominer', winAsset: /win64.*\.zip$/i, linuxAsset: /linux.*\.tar\.gz$/i },
-    download: 'https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.6/onezerominer-win64-1.8.6.zip',
+    download: 'https://ghfast.top/https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.6/onezerominer-win64-1.8.6.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/OneZeroMiner/onezerominer/releases/download/v1.8.6/onezerominer-linux-1.8.6.tar.gz',
     buildArgs(p) {
       const args = ['-a', p.algo || 'pearl', '-w', p.poolUser || ''];
       args.push('-o', p.poolUrl);
@@ -205,7 +255,8 @@ export const MINERS = {
     api: { kind: 'http', port: 3333, path: '/' },
     version: '0.52.3',
     github: { repo: 'andru-kun/wildrig-multi', winAsset: /windows.*\.zip$/i, linuxAsset: /linux.*\.tar\.(gz|xz)$/i },
-    download: 'https://github.com/andru-kun/wildrig-multi/releases/download/0.52.3/wildrig-multi-windows-0.52.3.zip',
+    download: 'https://ghfast.top/https://github.com/andru-kun/wildrig-multi/releases/download/0.52.3/wildrig-multi-windows-0.52.3.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/andru-kun/wildrig-multi/releases/download/0.52.3/wildrig-multi-linux-0.52.3.tar.gz',
     buildArgs(p) {
       const args = ['-a', p.algo || 'pearlhash', '-o', p.poolUrl];
       if (p.poolUser) args.push('-u', p.poolUser);
@@ -225,7 +276,10 @@ export const MINERS = {
     family: 'gminer',
     coins: ['PRL'],
     api: { kind: 'http', port: 4000, path: '/stat' },
+    version: '3.44',
     github: { repo: 'develsoftware/GMinerRelease', winAsset: /windows64\.zip$/i, linuxAsset: /linux64\.tar\.xz$/i },
+    download: 'https://ghfast.top/https://github.com/develsoftware/GMinerRelease/releases/download/3.44/gminer_3_44_windows64.zip',
+    downloadLinux: 'https://ghfast.top/https://github.com/develsoftware/GMinerRelease/releases/download/3.44/gminer_3_44_linux64.tar.xz',
     buildArgs(p) {
       const args = ['--algo', p.algo || 'pearl', '--server', p.poolUrl];
       if (p.poolUser) args.push('--user', p.poolUser);

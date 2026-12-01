@@ -199,7 +199,8 @@ export class Collector {
     const id = msg.id || msg.commandId;
     if (!id) return;
     const status = msg.ok ? 'ok' : 'error';
-    this.db.finishCommand(id, status, msg.output || msg.error || '');
+    const changes = this.db.finishCommand(id, status, msg.output || msg.error || '', rigId);
+    if (!changes) return;
     const rig = this.db.rigById(rigId);
     this.db.addEvent({
       level: msg.ok ? 'info' : 'error', category: 'command', rigId, rigName: rig?.name,
@@ -245,8 +246,8 @@ export class Collector {
     if (prev && data.miner?.accepted != null) {
       const dA = data.miner.accepted - (prev.miner?.accepted ?? 0);
       const dR = (data.miner.rejected ?? 0) - (prev.miner?.rejected ?? 0);
-      if (dA >= 0) accepted += dA;
-      if (dR >= 0) rejected += dR;
+      accepted += dA >= 0 ? dA : Math.max(0, data.miner.accepted);
+      rejected += dR >= 0 ? dR : Math.max(0, data.miner.rejected ?? 0);
     }
     // 副矿工份额独立累计（两套矿池账号，不能混到主矿工的份额里）
     let secondaryAccepted = rig.secondary_accepted || 0;
@@ -254,8 +255,8 @@ export class Collector {
     if (prev && data.secondaryMiner?.accepted != null) {
       const dA = data.secondaryMiner.accepted - (prev.secondaryMiner?.accepted ?? 0);
       const dR = (data.secondaryMiner.rejected ?? 0) - (prev.secondaryMiner?.rejected ?? 0);
-      if (dA >= 0) secondaryAccepted += dA;
-      if (dR >= 0) secondaryRejected += dR;
+      secondaryAccepted += dA >= 0 ? dA : Math.max(0, data.secondaryMiner.accepted);
+      secondaryRejected += dR >= 0 ? dR : Math.max(0, data.secondaryMiner.rejected ?? 0);
     }
 
     const live = {
