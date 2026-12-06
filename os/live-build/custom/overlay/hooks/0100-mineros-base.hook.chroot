@@ -27,8 +27,8 @@ if ! id miner >/dev/null 2>&1; then
   useradd -m -s /bin/bash -G sudo,video,render miner
 fi
 # 默认密码：mineros（首次登录请修改）
-echo 'root:mineros' | chpasswd
-echo 'miner:mineros' | chpasswd 2>/dev/null || true
+passwd -l root
+passwd -l miner 2>/dev/null || true
 
 # ---------- 目录与权限 ----------
 mkdir -p /opt/mineros/agent /opt/mineros/shared /opt/mineros/node /opt/mineros/miners \
@@ -51,8 +51,8 @@ chmod -R a+r /opt/mineros
 mkdir -p /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/mineros.conf <<'EOF'
 Port 22
-PermitRootLogin yes
-PasswordAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
 X11Forwarding no
 ClientAliveInterval 30
 EOF

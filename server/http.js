@@ -110,12 +110,14 @@ export function serveStatic(rootDir, urlPath, req, res) {
   try {
     rel = decodeURIComponent(urlPath.split('?')[0]);
   } catch {
-    return sendError(res, 400, '无效路径编码');
+    sendError(res, 400, '无效路径编码');
+    return true;
   }
   if (rel === '/' || rel === '') rel = '/index.html';
   const filePath = path.normalize(path.join(rootDir, rel));
   if (!filePath.startsWith(path.normalize(rootDir + path.sep))) {
-    return sendError(res, 403, '禁止访问');
+    sendError(res, 403, '禁止访问');
+    return true;
   }
   let stat;
   try { stat = fs.statSync(filePath); } catch { return false; }

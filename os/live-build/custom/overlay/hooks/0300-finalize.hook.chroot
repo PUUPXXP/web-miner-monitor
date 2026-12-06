@@ -42,7 +42,7 @@ cat > /etc/motd <<'EOF'
   矿工目录   : /opt/mineros/miners/
   日志       : /var/log/mineros/agent.log
 
-  默认账号 root / mineros（首次登录请修改：passwd）
+  本地管理用户名 miner，密码见系统盘 console-password.txt。
 
 EOF
 

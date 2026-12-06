@@ -357,6 +357,7 @@ CHROOT_ISO="$CHROOT_DIR$CHROOT_PROJECT/os/dist/$RAW_NAME"
 
 # ---------- 8. 发布产物 ----------
 step "取回 ISO 并生成元数据"
+chroot "$CHROOT_DIR" /bin/bash -lc "cd '$CHROOT_PROJECT' && bash os/build/verify-image.sh 'os/dist/$RAW_NAME'" || fail "最终镜像未通过自检"
 set_status "publishing" 92 "复制 ISO 到下载目录"
 ISO_NAME=$(basename "$CHROOT_ISO")
 cp -f "$CHROOT_ISO" "$DIST_DIR/$ISO_NAME" || { umount_chroot; fail "复制 ISO 失败"; }

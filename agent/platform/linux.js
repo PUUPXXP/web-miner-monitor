@@ -56,10 +56,10 @@ export function createPlatform() {
       for (const pidDir of readDir(PROC_ROOT())) {
         if (!/^\d+$/.test(pidDir)) continue;
         const pid = Number(pidDir);
-        if (excluded.has(pid)) continue;
+        if (excluded.has(pid) || pid === process.pid || pid === 1) continue;
         const cmd = readFile(`${PROC_ROOT()}/${pidDir}/cmdline`, '').split('\0').filter(Boolean);
         if (!cmd.length) continue;
-        if (path.basename(cmd[0]) === base || cmd.some((c) => path.basename(c) === base)) {
+        if (path.basename(cmd[0]) === base) {
           const stat = readFile(`${PROC_ROOT()}/${pidDir}/stat`, '');
           const startTicks = Number(stat.split(') ')[1]?.split(' ')[19]);
           const startedAt = Number.isFinite(startTicks) ? Math.round(startTicks / 100) * 10 : null;
@@ -72,7 +72,7 @@ export function createPlatform() {
           }
         }
       }
-      return excluded.size && portRe ? null : fallback;
+      return portRe && (excluded.size || /^(node|python[0-9.]*|sh|bash)$/.test(base)) ? null : fallback;
     },
 
     async detectMiners() {
@@ -92,12 +92,14 @@ export function createPlatform() {
     },
 
     async reboot() {
-      await runCmd('systemctl', ['reboot'], { timeout: 5000 });
+      const result = await runCmd('systemctl', ['reboot'], { timeout: 5000 });
+      if (!result.ok) throw new Error(result.stderr || result.error || 'systemctl 执行失败');
       return { ok: true, message: '矿机将在 5 秒后重启' };
     },
 
     async shutdown() {
-      await runCmd('systemctl', ['poweroff'], { timeout: 5000 });
+      const result = await runCmd('systemctl', ['poweroff'], { timeout: 5000 });
+      if (!result.ok) throw new Error(result.stderr || result.error || 'systemctl 执行失败');
       return { ok: true, message: '矿机将在 5 秒后关机' };
     },
 
@@ -121,7 +123,7 @@ export function readAmdSysfs() {
     const index = Number(m[1]);
     const hwmons = readDir(path.join(device, 'hwmon')).filter((x) => x.startsWith('hwmon'));
     let temp = null;
-    let fan = null;
+    let fanRpm = null;
     let power = null;
     for (const h of hwmons) {
       const base = path.join(device, 'hwmon', h);
@@ -131,8 +133,8 @@ export function readAmdSysfs() {
           if (Number.isFinite(v) && v > 0 && v < 150000) temp = Math.round(v / 1000);
         }
         if (/^fan\d+_input$/.test(f)) {
-          const v = Number(readFile(path.join(base, f), '').trim());
-          if (Number.isFinite(v) && v > 0) fan = Math.min(100, Math.round(v / 30));
+          const raw = readFile(path.join(base,f), '').trim();
+          if (/^\d+$/.test(raw)) fanRpm = Number(raw);
         }
         if (/^power\d+_average$/.test(f)) {
           const v = Number(readFile(path.join(base, f), '').trim());
@@ -150,7 +152,7 @@ export function readAmdSysfs() {
       vendor: 'amd',
       name: name || `AMD GPU ${index}`,
       temp,
-      fan,
+      fan: null, fanRpm,
       power,
       util: null,
       memUsed: memUsedKb ? Math.round(memUsedKb / 1024) : null,

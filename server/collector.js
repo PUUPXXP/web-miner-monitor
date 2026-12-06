@@ -39,6 +39,8 @@ export class Collector {
     return this._ws;
   }
 
+  close() { this._ws?.close(); }
+
   _bind(conn, rig) {
     conn.data.rigId = rig.id;
     const prev = this.agents.get(rig.id);
@@ -63,15 +65,17 @@ export class Collector {
   _sendWelcome(rigId, conn) {
     const rig = this.db.rigById(rigId);
     if (!rig) return;
-    conn.send({
+    const config=this.configFor(rig);
+    const sent=conn.send({
       type: 'welcome',
       serverTime: now(),
       rig: this.publicRig(rig),
-      config: this.configFor(rig),
+      config,
       pending: this.db.claimCommands(rigId).map((c) => ({
         id: c.id, type: c.type, payload: c.payload ? safeJson(c.payload) : null,
       })),
     });
+    if (sent) this.recordDelivery(rig.id,config);
   }
 
   _handleMessage(rigId, conn, msg) {
@@ -79,7 +83,7 @@ export class Collector {
     if (agent) agent.lastSeen = now();
     switch (msg?.type) {
       case 'hello':
-        this.db.updateRig(rigId, { agent_version: String(msg.version || '').slice(0, 40) });
+        this.db.updateRig(rigId, { ...reportedPlatform(msg), agent_version: String(msg.version || '').slice(0, 40) });
         if (msg.fingerprint) {
           const fp = String(msg.fingerprint).slice(0, 64);
           const clash = this.db.rigByFingerprint(fp);
@@ -119,13 +123,25 @@ export class Collector {
     } else if (body?.hello) {
       const ver = String(body.version || '').slice(0, 40);
       if (ver) {
-        this.db.updateRig(rig.id, { agent_version: ver });
+        this.db.updateRig(rig.id, { ...reportedPlatform(body), agent_version: ver });
         this._settleAgentUpdates(rig.id, ver);
       }
     }
     // 注意：命令统一由 /api/agent/commands 拉取，心跳不再领取命令，
     // 避免"心跳先领走、采集端却没处理"的丢失问题。
-    return { config: this.configFor(rig), commands: [], serverTime: now() };
+    const config=this.configFor(rig);
+    this.recordDelivery(rig.id,config);
+    return { config, commands: [], serverTime: now() };
+  }
+
+  recordDelivery(rigId,config) {
+    for (const [slot,sheet] of [['primary',config.flightSheet],['secondary',config.secondaryFlightSheet]]) {
+      const revision=sheet?.revision || null;
+      const previous=this.db.db.prepare('SELECT revision FROM sheet_deliveries WHERE rig_id=? AND slot=?').get(rigId,slot);
+      if ((previous?.revision || null)===revision) continue;
+      this.db.db.prepare('INSERT OR REPLACE INTO sheet_deliveries VALUES(?,?,?,?)').run(rigId,slot,revision,now());
+      this.db.addEvent({rigId,category:'config',message:`下发飞行表（${slot}） ${revision?.slice(0,10) || '取消分配'}`});
+    }
   }
 
   configFor(rig) {
@@ -137,8 +153,8 @@ export class Collector {
       coin: rig.coin,
       enabled: !!rig.enabled,
       maintenance: !!rig.maintenance,
-      flightSheet: sheet ? { id: sheet.id, name: sheet.name, coin: sheet.coin, config: safeJson(sheet.config) } : null,
-      secondaryFlightSheet: secondarySheet ? { id: secondarySheet.id, name: secondarySheet.name, coin: secondarySheet.coin, config: safeJson(secondarySheet.config) } : null,
+      flightSheet: sheet ? { revision:this.db.sheetRevision(sheet), id: sheet.id, name: sheet.name, coin: sheet.coin, config: safeJson(sheet.config) } : null,
+      secondaryFlightSheet: secondarySheet ? { revision:this.db.sheetRevision(secondarySheet), id: secondarySheet.id, name: secondarySheet.name, coin: secondarySheet.coin, config: safeJson(secondarySheet.config) } : null,
       heartbeatSec: num(this.db.setting('heartbeatSec')) ?? 5,
     };
   }
@@ -172,25 +188,19 @@ export class Collector {
    */
   _settleAgentUpdates(rigId, version) {
     try {
-      for (const job of this.db.recentUpdateJobs(50)) {
+      for (const job of this.db.db.prepare("SELECT * FROM update_jobs WHERE rig_id=? AND kind='agent' AND status='running'").all(rigId)) {
         if (job.rig_id !== rigId || job.kind !== 'agent') continue;
         if (job.status !== 'running' && job.status !== 'pending') continue;
         const target = String(job.to_version || '');
         const targetVer = target.replace(/^builtin-/, '');
         const current = String(version || '');
-        // 旧版本退出前的最后一次心跳版本号仍小于目标版本，跳过不提前结单
-        if (targetVer && current && cmpVersion(current, targetVer) < 0) continue;
-        const matched = !targetVer || (current && cmpVersion(current, targetVer) >= 0);
-        if (!matched) continue;
+        if (!current || current !== targetVer) continue;
         this.db.updateJob(job.id, {
-          status: matched ? 'ok' : 'error',
-          progress: matched ? 100 : job.progress || 0,
-          message: matched
-            ? `采集端已重启，当前版本 ${current || '未知'}`
-            : `采集端版本 ${current || '未知'} 未达到目标 ${target}`,
+          status: 'ok', progress: 100,
+          message: `采集端已重启，当前版本 ${current}`,
           done_at: now(),
         });
-        this.bus?.broadcast({ type: 'update.progress', job: { id: job.id, rigId, status: matched ? 'ok' : 'error', progress: matched ? 100 : 0 } });
+        this.bus?.broadcast({ type: 'update.progress', job: { id: job.id, rigId, status: 'ok', progress: 100 } });
       }
     } catch { /* 升级记录收尾失败不影响采集端 */ }
   }
@@ -215,6 +225,17 @@ export class Collector {
     if (!rig) return;
     const ts = now();
     const data = sanitizeStats(msg);
+    for (const [slot, sheetId] of [['primary',rig.flight_sheet_id],['secondary',rig.secondary_flight_sheet_id]]) {
+      const rev = msg.agent?.applied?.[slot];
+      if (typeof rev === 'string' && sheetId) {
+        const result = this.db.db.prepare(`INSERT INTO sheet_receipts(rig_id,slot,revision,confirmed_at)
+          SELECT rig_id,slot,revision,? FROM sheet_deliveries WHERE rig_id=? AND slot=? AND revision=?
+          AND NOT EXISTS (SELECT 1 FROM sheet_receipts r WHERE r.rig_id=sheet_deliveries.rig_id
+            AND r.slot=sheet_deliveries.slot AND r.revision=sheet_deliveries.revision AND r.confirmed_at>=sheet_deliveries.sent_at)
+          ON CONFLICT(rig_id,slot,revision) DO UPDATE SET confirmed_at=excluded.confirmed_at`).run(ts,rigId,slot,rev);
+        if (result.changes) this.db.addEvent({rigId,category:'config',message:`设备确认飞行表（${slot}） ${rev.slice(0,10)}`});
+      }
+    }
     const prev = this.live.get(rigId);
 
     const gpus = data.gpus;
@@ -304,6 +325,8 @@ export class Collector {
       online: 1,
       last_seen: ts,
       agent_version: data.agent?.version || rig.agent_version,
+      ...reportedPlatform(data.agent),
+      ...(isPlainObject(msg.agent?.systemVersions) ? {system_versions:JSON.stringify(msg.agent.systemVersions)} : {}),
       os_info: data.system?.os || rig.os_info,
       cpu_name: data.system?.cpu || rig.cpu_name,
       gpu_summary: gpus.map((g) => g.name).filter(Boolean).join(', ').slice(0, 300) || rig.gpu_summary,
@@ -337,10 +360,11 @@ export class Collector {
     if (data.agent?.version) this._settleAgentUpdates(rigId, data.agent.version);
 
     const lastSample = this.lastSampleAt.get(rigId) || 0;
-    if (ts - lastSample >= SAMPLE_INTERVAL_MS && gpus.length) {
+    if (ts - lastSample >= SAMPLE_INTERVAL_MS) {
       this.lastSampleAt.set(rigId, ts);
       try {
-        this.db.insertGpuSamples(rigId, Math.floor(ts / 1000) * 1000, gpus.map((g, i) => ({ ...g, index: g.index ?? i })));
+        this.db.db.prepare('INSERT OR REPLACE INTO rig_samples VALUES(?,?,?,?,?,?)').run(rigId, ts, totalHash, power, tempMax, fanMax);
+        if (gpus.length) this.db.insertGpuSamples(rigId, Math.floor(ts / 1000) * 1000, gpus.map((g, i) => ({ ...g, index: g.index ?? i })));
       } catch (e) {
         this.log?.warn?.(`写入 GPU 采样失败: ${e.message}`);
       }
@@ -379,6 +403,8 @@ export class Collector {
       if (t - (agent.lastSeen || 0) > timeoutMs) {
         try { agent.conn?.close(4001, 'timeout'); } catch { /* ignore */ }
         this._setOffline(rigId, '心跳超时');
+      } else if (agent.conn?.open) {
+        for (const c of this.db.claimCommands(rigId)) agent.conn.send({type:'command',id:c.id,command:c.type,payload:safeJson(c.payload)});
       }
     }
     for (const rig of this.db.listRigs()) {
@@ -438,7 +464,11 @@ export class Collector {
   sendTo(rigId, msg) {
     const agent = this.agents.get(rigId);
     if (!agent?.conn) return false;
-    return agent.conn.send(msg);
+    const sent = agent.conn.send(msg);
+    if (sent && msg.type === 'command') this.db.db.prepare(
+      "UPDATE commands SET status='sent',claimed_at=? WHERE id=? AND rig_id=? AND status='pending'"
+    ).run(now(), msg.id, rigId);
+    return sent;
   }
 
   isConnected(rigId) {
@@ -458,8 +488,10 @@ export class Collector {
     if (!rig) return false;
     const agent = this.agents.get(rigId);
     if (agent?.conn) {
-      agent.conn.send({ type: 'config', config: this.configFor(rig) });
-      return true;
+      const config=this.configFor(rig);
+      const sent=agent.conn.send({type:'config',config});
+      if (sent) this.recordDelivery(rig.id,config);
+      return sent;
     }
     return false; // HTTP 模式下由下一次心跳带回新配置
   }
@@ -470,6 +502,7 @@ function sanitizeStats(msg) {
   return {
     agent: {
       version: String(msg.agent?.version || '').slice(0, 40),
+      ...reportedPlatform(msg.agent),
       hostname: String(msg.agent?.hostname || '').slice(0, 80),
       osImage: msg.agent?.osImage ? String(msg.agent.osImage).slice(0, 80) : null,
     },
@@ -506,7 +539,7 @@ function sanitizeStats(msg) {
       vendor: g.vendor === 'amd' ? 'amd' : 'nvidia',
       hashrate: num(g.hashrate),
       temp: num(g.temp),
-      fan: num(g.fan),
+      fan: num(g.fan), fanRpm: num(g.fanRpm),
       power: num(g.power),
       util: num(g.util),
       memUsed: num(g.memUsed),
@@ -578,12 +611,6 @@ function maxOrNull(arr) {
 function safeJson(s) {
   try { return JSON.parse(s); } catch { return null; }
 }
-function cmpVersion(a, b) {
-  const pa = String(a || '0').split(/[.\-+]/).map((x) => Number(x) || 0);
-  const pb = String(b || '0').split(/[.\-+]/).map((x) => Number(x) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const d = (pa[i] || 0) - (pb[i] || 0);
-    if (d) return d;
-  }
-  return 0;
+function reportedPlatform(agent) {
+  return ['linux', 'win32'].includes(agent?.platform) ? { platform: agent.platform } : {};
 }

@@ -1,3 +1,4 @@
+import { advanceRollouts } from './rollouts.js';
 // 服务端入口：HTTP + WebSocket + 定时任务
 import http from 'node:http';
 import path from 'node:path';
@@ -14,7 +15,7 @@ import { AlertEngine } from './alerts.js';
 import { NetworkStats } from './network.js';
 import { createApi } from './api.js';
 import { serveStatic, sendJson, sendError } from './http.js';
-import { now, hashPassword } from '../shared/util.js';
+import { now } from '../shared/util.js';
 import { SERVER_VERSION } from '../shared/version.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -127,11 +128,14 @@ function seedDefaults() {
 }
 seedDefaults();
 
-const api = createApi({ db, bus, collector, alerts, history, network, auth, log, appRoot: ROOT, dataDir: cfg.dataDir, startedAt });
+const api = createApi({ db, bus, collector, alerts, history, network, auth, log, settingsDefaults: { agentAutoRegister: cfg.agentAutoRegister, publicUrl: cfg.publicUrl }, appRoot: ROOT, dataDir: cfg.dataDir, startedAt });
 
 // ───────── HTTP 服务 ─────────
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+const inFlight = new Set();
+async function handleRequest(req, res) {
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { return sendError(res, 400, '无效请求地址'); }
   const p = url.pathname;
 
   // 通用安全头
@@ -160,10 +164,20 @@ const server = http.createServer(async (req, res) => {
     if (serveStatic(path.join(ROOT, 'web'), '/index.html', req, res)) return;
   }
   sendError(res, 404, '资源不存在');
+}
+const server = http.createServer((req, res) => {
+  if (closing) return sendError(res, 503, '服务正在停止');
+  const task = handleRequest(req, res).catch((err) => {
+    log.error(err.stack || err.message);
+    if (res.headersSent) res.destroy();
+    else sendError(res, 500, '服务器内部错误');
+  });
+  inFlight.add(task);
+  task.finally(() => inFlight.delete(task));
 });
 
 // WebSocket：浏览器控制台（会话 Cookie 校验）
-bus.attach(server, { path: '/ws', verify: (req) => auth.verifyWs(req) });
+bus.attach(server, { path: '/ws', sessionFor: (req) => auth.wsSession(req) });
 // WebSocket：采集端
 collector.attach(server, auth);
 
@@ -192,12 +206,12 @@ function every(ms, fn, label) {
 
 every(5_000, () => {
   collector.tick();
+  advanceRollouts(db);
 }, 'collector-tick');
 
 // 每 5 分钟：机器/币种聚合 + 清理
 every(5 * 60_000, () => {
   history.rollup();
-  history.rollupCoins(Math.floor(now() / 300_000) * 300_000);
 }, 'rollup');
 
 // 每小时：保留策略与长期无回执命令清理（默认 30 天）
@@ -222,7 +236,7 @@ function printBanner(port) {
   logLine('info', '  ─────────────────────────────────────────────');
   for (const u of urls) logLine('info', `  控制台: ${u}`);
   logLine('info', `  数据目录: ${cfg.dataDir}`);
-  logLine('info', `  自动注册采集端: ${cfg.agentAutoRegister ? '已开启' : '已关闭'}`);
+  logLine('info', `  自动注册采集端: ${(db.setting('agentAutoRegister') ?? cfg.agentAutoRegister) ? '已开启' : '已关闭'}`);
   logLine('info', '  ─────────────────────────────────────────────');
   logLine('info', '');
 }
@@ -232,13 +246,14 @@ server.on('error', (err) => {
   if (err.code === 'EADDRINUSE' && listenPort - cfg.port < 10 && !process.env.MM_PORT) {
     log.warn(`端口 ${listenPort} 被占用，尝试 ${listenPort + 1} ...`);
     listenPort += 1;
-    setTimeout(() => server.listen(listenPort, cfg.host), 120);
+    setTimeout(() => { if (!closing) server.listen(listenPort, cfg.host); }, 120);
   } else {
     log.error(`启动失败: ${err.message}`);
     process.exit(1);
   }
 });
 server.on('listening', () => {
+  listenPort = server.address().port;
   printBanner(listenPort);
   try { fs.writeFileSync(path.join(cfg.dataDir, 'server-port.txt'), String(listenPort)); } catch { /* ignore */ }
 });
@@ -246,16 +261,23 @@ server.listen(listenPort, cfg.host);
 
 // ───────── 优雅退出 ─────────
 let closing = false;
-function shutdown(signal) {
+async function shutdown(signal) {
   if (closing) return;
   closing = true;
   log.info(`收到 ${signal}，正在停止...`);
   for (const t of timers) clearInterval(t);
   alerts.stop();
+  const drained = new Promise((resolve) => server.close(resolve));
   bus.close();
-  try { server.close(); } catch { /* ignore */ }
+  collector.close();
+  const deadline = setTimeout(() => {
+    log.error('停止超时，仍有连接或任务未结束');
+    process.exit(1);
+  }, 30_000);
+  await Promise.all([drained, ...inFlight]);
+  clearTimeout(deadline);
   db.close();
-  setTimeout(() => process.exit(0), 300).unref?.();
+  process.exit(0);
 }
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));

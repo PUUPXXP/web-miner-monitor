@@ -1,174 +1,63 @@
 #!/bin/sh
-# ============================================================
-# MinerOS 首次启动：从 U 盘读取 rig.conf，生成采集端配置
-# 兼容 Hive OS 风格的 rig.conf（SERVER_URL / RIG_ID / RIG_PASSWD）
-# ============================================================
+# Mount the writable area on the boot USB before starting the agent.
 set -eu
-
-LOG=/var/log/mineros-firstboot.log
-mkdir -p /var/log /etc/mineros /var/lib/mineros /opt/mineros/miners
-exec >"$LOG" 2>&1
-echo "=== MinerOS firstboot $(date -Is) ==="
-
-# ---------- 数据分区：卷标 MINEROS-DATA 的 ext4 会挂到 /data ----------
-# 作用：把「配置 + 采集端状态 + 已下载矿工」从根 overylay 分离，重刷镜像后仍保留
-if [ -b /dev/disk/by-label/MINEROS-DATA ]; then
-  mkdir -p /data
-  if mount -t ext4 /dev/disk/by-label/MINEROS-DATA /data 2>/dev/null; then
-    echo "数据分区已挂载到 /data"
-    mkdir -p /data/state /data/miners /data/etc
-    # 已有配置优先（重刷镜像后沿用）
-    if [ -f /data/etc/agent.json ]; then
-      cp /data/etc/agent.json /etc/mineros/agent.json
-      echo "从数据分区恢复 agent.json"
-    fi
-    rm -rf /var/lib/mineros /opt/mineros/miners
-    ln -sfn /data/state /var/lib/mineros
-    ln -sfn /data/miners /opt/mineros/miners
-    mkdir -p /var/lib/mineros /opt/mineros/miners
-  else
-    echo "数据分区挂载失败，使用内存持久化"
-  fi
-fi
-
-# ---------- 解析 key=value ----------
-cfg_get() {
-  [ -f "$1" ] || return 0
-  sed -n "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*//p" "$1" | head -n1 | tr -d '\r' | sed -e 's/^["'\'']//' -e 's/["'\'']$//' -e 's/[[:space:]]*$//'
-}
-
-# ---------- 寻找包含 rig.conf 的分区 ----------
-find_rig_conf() {
-  for d in /media/* /media/*/* /run/media/*/* /mnt/* /boot /cdrom /opt/mineros/usb; do
-    [ -d "$d" ] || continue
-    if [ -f "$d/rig.conf" ]; then echo "$d/rig.conf"; return 0; fi
-    if [ -f "$d/mineros/rig.conf" ]; then echo "$d/mineros/rig.conf"; return 0; fi
+umask 077
+die() { echo "MinerOS: $*" >&2; exit 1; }
+mkdir -p /data /mnt/mineros-usb /var/lib/mineros /etc/mineros /opt/mineros/miners
+bootdev=$(findmnt -n -o SOURCE /run/live/medium || findmnt -n -o SOURCE /lib/live/mount/medium) || die "未找到 Live 启动盘"
+parent_disk() { lsblk -ndo PKNAME "$1" | head -1; }
+bootdisk=$(parent_disk "$bootdev")
+[ -n "$bootdisk" ] || bootdisk=$(basename "$(readlink -f "$bootdev")")
+dev=""
+for label in MINERDATA MINEROS-DATA; do
+  for candidate in $(blkid -t "LABEL=$label" -o device); do
+    if [ "$(parent_disk "$candidate")" = "$bootdisk" ]; then dev=$candidate; break 2; fi
   done
-  for dev in /dev/disk/by-label/MINEROS /dev/disk/by-label/MMBOOT; do
-    [ -e "$dev" ] || continue
-    mkdir -p /mnt/mmboot
-    if mount -o ro "$dev" /mnt/mmboot 2>/dev/null; then
-      if [ -f /mnt/mmboot/rig.conf ]; then echo /mnt/mmboot/rig.conf; return 0; fi
-      umount /mnt/mmboot 2>/dev/null || true
+done
+[ -n "$dev" ] || die "启动盘缺少 MINERDATA 数据分区，请运行制盘工具"
+case "$(blkid -s TYPE -o value "$dev")" in
+  ext4) mount "$dev" /data; media=/data ;;
+  exfat|vfat)
+    mount -o umask=077 "$dev" /mnt/mineros-usb
+    media=/mnt/mineros-usb
+    image="$media/mineros-data.ext4"
+    if [ ! -e "$image" ]; then
+      avail=$(df -Pk "$media" | awk 'END{print int(($4-131072)/1024)}')
+      [ "$avail" -ge 256 ] || die "可写空间不足"
+      if [ "$(blkid -s TYPE -o value "$dev")" = vfat ] && [ "$avail" -gt 3900 ]; then avail=3900; fi
+      tmp=$(mktemp "$media/.mineros-data.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
+      truncate -s "${avail}M" "$tmp"
+      mkfs.ext4 -q -F -m 1 "$tmp"
+      sync "$tmp"; mv "$tmp" "$image"; sync
     fi
-  done
-  return 0
-}
-
-RIG_CONF="$(find_rig_conf)"
-SERVER_URL=""
-RIG_ID=""
-RIG_PASSWD=""
-RIG_NAME=""
-ALLOW_REBOOT="true"
-ALLOW_RUN="true"
-
-if [ -n "${RIG_CONF:-}" ]; then
-  echo "找到配置: $RIG_CONF"
-  SERVER_URL="$(cfg_get "$RIG_CONF" SERVER_URL)"
-  RIG_ID="$(cfg_get "$RIG_CONF" RIG_ID)"
-  RIG_PASSWD="$(cfg_get "$RIG_CONF" RIG_PASSWD)"
-  RIG_NAME="$(cfg_get "$RIG_CONF" RIG_NAME)"
-  ALLOW_REBOOT="$(cfg_get "$RIG_CONF" ALLOW_REBOOT)"
-  ALLOW_RUN="$(cfg_get "$RIG_CONF" ALLOW_RUN)"
-  cp "$RIG_CONF" /etc/mineros/rig.conf 2>/dev/null || true
-else
-  echo "未找到 rig.conf，将自动注册（需先在控制台开启自动注册）"
+    mount -o loop,noatime "$image" /data || die "持久化文件系统挂载失败，请离线检查"
+    ;;
+  *) die "不支持的数据分区格式" ;;
+esac
+mkdir -p /data/state /data/etc /data/miners /data/releases
+mount --bind /data/state /var/lib/mineros
+mount --bind /data/etc /etc/mineros
+if [ ! -e /data/.miners-imported ]; then
+  cp -an /opt/mineros/miners/. /data/miners/
+  if [ "$media" != /data ] && [ -d "$media/miners" ]; then cp -an "$media/miners/." /data/miners/; fi
+  touch /data/.miners-imported
 fi
-
-SERVER_URL="${SERVER_URL:-${MM_DEFAULT_SERVER:-http://127.0.0.1:8787}}"
-SERVER_URL="${SERVER_URL%/}"
-[ -n "$SERVER_URL" ] || SERVER_URL="http://127.0.0.1:8787"
-
-HOSTNAME_DEFAULT="$(cat /proc/sys/kernel/hostname 2>/dev/null || echo mineros)"
-RIG_NAME="${RIG_NAME:-$HOSTNAME_DEFAULT}"
-ALLOW_REBOOT="${ALLOW_REBOOT:-true}"
-ALLOW_RUN="${ALLOW_RUN:-true}"
-
-# 机器指纹：machine-id（持久化后保持不变）
-MACHINE_ID="$(cat /etc/machine-id 2>/dev/null || cat /var/lib/dbus/machine-id 2>/dev/null || echo unknown)"
-FP="mm-linux-$(printf '%s' "$MACHINE_ID" | sha256sum | cut -c1-24)"
-
-# ---------- 写 agent 配置 ----------
-# 已有配置（数据分区恢复）则不覆盖服务器/密钥，只补全缺失字段
-python3 - "$SERVER_URL" "$RIG_ID" "$RIG_PASSWD" "$RIG_NAME" "$FP" "$ALLOW_REBOOT" "$ALLOW_RUN" <<'PY'
-import json, os, sys
-server, rig_id, token, name, fp, reboot, run = sys.argv[1:8]
-path = "/etc/mineros/agent.json"
-cfg = {}
-if os.path.exists(path):
-    try:
-        cfg = json.load(open(path))
-    except Exception:
-        cfg = {}
-cfg.setdefault("serverUrl", server)
-if rig_id:
-    cfg["rigId"] = rig_id
-if token:
-    cfg["token"] = token
-cfg.setdefault("name", name)
-cfg.setdefault("workDir", "/var/lib/mineros")
-cfg.setdefault("minerPath", "/opt/mineros/miners")
-cfg.setdefault("intervalSec", 5)
-cfg.setdefault("allowReboot", reboot.lower() != "false")
-cfg.setdefault("allowRun", run.lower() != "false")
-cfg.setdefault("allowUpdate", True)
-cfg.setdefault("fingerprint", fp)
-cfg["osImage"] = "MinerOS"
-with open(path, "w") as f:
-    json.dump(cfg, f, indent=2)
-# 同步一份到数据分区，重刷镜像后可恢复
-if os.path.isdir("/data/etc"):
-    try:
-        json.dump(cfg, open("/data/etc/agent.json", "w"), indent=2)
-    except Exception:
-        pass
-print("已写入", path)
-PY
-
-# ---------- 安装采集端：U 盘离线包 > 服务器下载 ----------
-install_agent() {
-  for d in /media/* /media/*/* /run/media/*/* /mnt/*; do
-    [ -f "$d/mineros-agent.tar.gz" ] || continue
-    echo "离线安装采集端: $d/mineros-agent.tar.gz"
-    if tar -xzf "$d/mineros-agent.tar.gz" -C /opt/mineros; then return 0; fi
-  done
-  echo "从服务器下载采集端: $SERVER_URL/api/agent/bundle"
-  TMP="$(mktemp -d)"
-  if curl -fsSL --max-time 120 "$SERVER_URL/api/agent/bundle" -o "$TMP/agent.zip"; then
-    mkdir -p "$TMP/x"
-    ( cd "$TMP/x" && unzip -q "$TMP/agent.zip" )
-    if [ -f "$TMP/x/agent/agent.js" ]; then
-      cp -a "$TMP/x/agent/." /opt/mineros/agent/
-      cp -a "$TMP/x/shared/." /opt/mineros/shared/
-      echo 1.1.0 > /opt/mineros/VERSION
-      rm -rf "$TMP"
-      return 0
-    fi
-  fi
-  rm -rf "$TMP"
-  return 1
-}
-
-if [ ! -f /opt/mineros/agent/agent.js ]; then
-  if ! install_agent; then
-    echo "采集端安装失败：请检查服务器地址/网络，或把 mineros-agent.tar.gz 放到 U 盘根目录后重启"
-  fi
+mount --bind /data/miners /opt/mineros/miners
+if [ ! -e /data/current ]; then
+  release=$(mktemp -d /data/releases/base.XXXXXX)
+  cp -a /opt/mineros/agent /opt/mineros/shared /opt/mineros/VERSION "$release/"
+  if [ -f "$media/mineros-agent.tar.gz" ]; then tar -xzf "$media/mineros-agent.tar.gz" -C "$release"; fi
+  [ -s "$release/agent/agent.js" ] && [ -s "$release/shared/version.js" ] || die "采集端缺失"
+  sed -n "s/.*AGENT_VERSION = '\([^']*\)'.*/\1/p" "$release/shared/version.js" > "$release/VERSION"
+  [ -s "$release/VERSION" ] || die "离线包缺少版本"
+  ln -s "$release" /data/current
 fi
+# /opt is the disposable Live overlay. The persistent release is selected by one symlink.
+for part in agent shared VERSION; do
+  if [ ! -L "/opt/mineros/$part" ]; then mv "/opt/mineros/$part" "/opt/mineros/$part.image"; fi
+  ln -sfn "/data/current/$part" "/opt/mineros/$part"
+done
+/opt/mineros/node/bin/node /opt/mineros/tools/configure.mjs "$media" /etc/mineros
 
-# Node 由镜像内置（/opt/mineros/node/bin/node）
-if [ ! -x /opt/mineros/node/bin/node ]; then
-  echo "警告：镜像内未找到 Node.js"
-fi
-
-# ---------- 系统信息 ----------
-cat > /etc/mineros-release <<EOF
-MinerOS 1.0.0 (Debian 12 bookworm, amd64)
-rig: $RIG_NAME
-server: $SERVER_URL
-EOF
-
-# 控制台不休眠
-setterm -blank 0 -powerdown 0 2>/dev/null || true
-
-echo "=== firstboot 完成 ==="
+printf 'MinerOS (Debian 12 amd64)\n' > /etc/mineros-release

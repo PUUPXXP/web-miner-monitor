@@ -57,65 +57,30 @@ export class History {
   /** 单机曲线：优先 rig_buckets，跨多个 5 分钟桶时取均值避免放大 */
   rigSeries(rigId, { from, to, granularity }) {
     const step = Math.max(60, Number(granularity) || pickGranularity(to - from)) * 1000;
-    const rows = this.db.db.prepare(`SELECT ts, hashrate, power, temp_max, fan_max, accepted, rejected, samples
-      FROM rig_buckets WHERE rig_id = ? AND ts BETWEEN ? AND ? ORDER BY ts ASC`).all(rigId, from, to);
-    const byStep = new Map();
-    for (const r of rows) {
-      const key = Math.floor(r.ts / step) * step;
-      let agg = byStep.get(key);
-      if (!agg) {
-        agg = { ts: key, hashrate: 0, power: 0, tempMax: 0, fanMax: 0, accepted: 0, rejected: 0, n: 0 };
-        byStep.set(key, agg);
-      }
-      agg.hashrate += num(r.hashrate) ?? 0;
-      agg.power += num(r.power) ?? 0;
-      agg.tempMax = Math.max(agg.tempMax, num(r.temp_max) ?? 0);
-      agg.fanMax = Math.max(agg.fanMax, num(r.fan_max) ?? 0);
-      agg.accepted = Math.max(agg.accepted, num(r.accepted) ?? 0);
-      agg.rejected = Math.max(agg.rejected, num(r.rejected) ?? 0);
-      agg.n += 1;
-    }
-    return [...byStep.values()].map((a) => ({
-      ...a,
-      hashrate: round2(a.hashrate / (a.n || 1)),
-      power: round2(a.power / (a.n || 1)),
-      tempMax: a.tempMax || null,
-      fanMax: a.fanMax || null,
-    })).sort((a, b) => a.ts - b.ts);
+    return this.db.db.prepare(`SELECT CAST(ts / ? AS INTEGER) * ? AS ts,
+      ROUND(AVG(hashrate),2) AS hashrate, ROUND(AVG(power),2) AS power,
+      MAX(temp_max) AS tempMax, MAX(fan_max) AS fanMax, MAX(accepted) AS accepted,
+      MAX(rejected) AS rejected, COUNT(*) AS n FROM rig_buckets WHERE rig_id=? AND ts BETWEEN ? AND ?
+      GROUP BY CAST(ts / ? AS INTEGER) ORDER BY ts`).all(step, step, rigId, from, to, step);
   }
 
   /** 逐卡曲线（直接读 10s 采样，按 GPU 分组） */
   gpuSeries(rigId, { from, to, granularity }) {
     const step = Math.max(60, Number(granularity) || pickGranularity(to - from)) * 1000;
-    const rows = this.db.gpuSamples(rigId, from, to, 20000);
-    const byGpu = new Map();
-    for (const r of rows) {
-      const key = Math.floor(r.ts / step) * step;
-      if (!byGpu.has(r.gpuIndex)) byGpu.set(r.gpuIndex, new Map());
-      const steps = byGpu.get(r.gpuIndex);
-      let agg = steps.get(key);
-      if (!agg) { agg = { ts: key, hashrate: [], temp: [], fan: [], power: [], util: [], name: r.name }; steps.set(key, agg); }
-      for (const k of ['hashrate', 'temp', 'fan', 'power', 'util']) {
-        const v = num(r[k]);
-        if (v !== null) agg[k].push(v);
-      }
-    }
+    const rows = this.db.db.prepare(`SELECT gpu_index, CAST(ts / ? AS INTEGER) * ? AS bucket,
+      MIN(name) AS name, AVG(hashrate) AS hashrate, AVG(temp) AS temp, AVG(fan) AS fan,
+      AVG(power) AS power, AVG(util) AS util FROM gpu_samples
+      WHERE rig_id = ? AND ts BETWEEN ? AND ? GROUP BY gpu_index, bucket ORDER BY gpu_index, bucket`)
+      .all(step, step, rigId, from, to);
     const gpus = [];
-    for (const [index, steps] of [...byGpu.entries()].sort((a, b) => a[0] - b[0])) {
-      const series = [...steps.values()].sort((a, b) => a.ts - b.ts);
-      const avg = (arr) => (arr.length ? Math.round((arr.reduce((s, v) => s + v, 0) / arr.length) * 100) / 100 : null);
-      gpus.push({
-        index,
-        name: series[0]?.name || `GPU ${index}`,
-        points: series.map((s) => ({
-          ts: s.ts,
-          hashrate: avg(s.hashrate),
-          temp: avg(s.temp),
-          fan: avg(s.fan),
-          power: avg(s.power),
-          util: avg(s.util),
-        })),
-      });
+    for (const row of rows) {
+      let gpu = gpus.at(-1);
+      if (gpu?.index !== row.gpu_index) {
+        gpu = { index: row.gpu_index, name: row.name || `GPU ${row.gpu_index}`, points: [] };
+        gpus.push(gpu);
+      }
+      gpu.points.push({ ts: row.bucket, hashrate: round2(row.hashrate), temp: round2(row.temp),
+        fan: round2(row.fan), power: round2(row.power), util: round2(row.util) });
     }
     return gpus;
   }
@@ -130,7 +95,9 @@ export class History {
     let n = 0;
     for (const rig of rigs) {
       // 先按采样时刻 ts 对多卡求和得到整机算力/功耗，再对 5 分钟窗口取平均
-      const rows = this.db.db.prepare(`SELECT COUNT(*) AS n, AVG(hr) AS hr, AVG(pw) AS pw,
+      let rows = this.db.db.prepare(`SELECT COUNT(*) AS n, AVG(hashrate) AS hr, AVG(power) AS pw,
+        MAX(temp) AS tmax, MAX(fan) AS fmax FROM rig_samples WHERE rig_id=? AND ts>=? AND ts<?`).get(rig.id,from,to);
+      if (!rows.n) rows = this.db.db.prepare(`SELECT COUNT(*) AS n, AVG(hr) AS hr, AVG(pw) AS pw,
         MAX(tmax) AS tmax, MAX(fmax) AS fmax FROM (
           SELECT ts, SUM(hashrate) AS hr, SUM(power) AS pw, MAX(temp) AS tmax, MAX(fan) AS fmax
           FROM gpu_samples WHERE rig_id = ? AND ts >= ? AND ts < ? GROUP BY ts
@@ -148,7 +115,7 @@ export class History {
       n++;
     }
     // 币种汇总（含双挖副币种）
-    this.rollupCoins(from);
+    this.rollupCoins(to);
     return n;
   }
 
@@ -187,6 +154,7 @@ export class History {
   /** 保留策略：GPU 明细 7 天，桶 90 天 */
   purge() {
     const t = now();
+    this.db.db.prepare('DELETE FROM rig_samples WHERE ts < ?').run(t - 7 * 86400_000);
     this.db.purgeGpuSamples(t - 7 * 86400_000);
     this.db.db.prepare('DELETE FROM rig_buckets WHERE ts < ?').run(t - 90 * 86400_000);
     this.db.db.prepare('DELETE FROM buckets WHERE ts < ?').run(t - 90 * 86400_000);

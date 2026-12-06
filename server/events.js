@@ -10,13 +10,18 @@ export class EventBus {
     this._flushTimer = null;
   }
 
-  attach(httpServer, { path = '/ws', verify } = {}) {
+  attach(httpServer, { path = '/ws', sessionFor } = {}) {
     this.ws = attachWs(httpServer, {
       path,
-      verify,
-      onConnection: (conn) => {
+      verify: (req) => Boolean(sessionFor(req)),
+      onConnection: (conn, req) => {
+        const session = sessionFor(req);
+        if (!session) return conn.close(1008, 'session expired');
+        conn.data.session = session;
+        const expiry = setTimeout(() => conn.close(1008, 'session expired'), Math.max(0, session.expiresAt - Date.now()));
+        expiry.unref();
         this.clients.add(conn);
-        conn.on('close', () => this.clients.delete(conn));
+        conn.on('close', () => { clearTimeout(expiry); this.clients.delete(conn); });
         conn.on('message', (raw) => {
           let msg;
           try { msg = JSON.parse(raw); } catch { return; }
@@ -54,7 +59,8 @@ export class EventBus {
 
   _send(payload) {
     for (const c of this.clients) {
-      if (c.open) c.send(payload);
+      if (c.data.session.expiresAt <= Date.now()) c.close(1008, 'session expired');
+      else if (c.open) c.send(payload);
     }
   }
 
@@ -70,5 +76,15 @@ export class EventBus {
     }
   }
 
-  close() { this.ws?.close(); }
+  revokeSessions(matches) {
+    for (const conn of this.clients) {
+      if (matches(conn.data.session)) conn.close(1008, 'session revoked');
+    }
+  }
+
+  close() {
+    clearTimeout(this._flushTimer);
+    this._pending.clear();
+    this.ws?.close();
+  }
 }

@@ -87,9 +87,10 @@ const stateFile = path.join(config.workDir, 'agent-state.json');
 let state = {};
 try { if (fs.existsSync(stateFile)) state = JSON.parse(fs.readFileSync(stateFile, 'utf8').replace(/^\uFEFF/, '')); } catch { state = {}; }
 function saveState() {
-  try { fs.writeFileSync(stateFile, JSON.stringify(state, null, 2), 'utf8'); } catch { /* ignore */ }
+  try { fs.writeFileSync(stateFile + '.new', JSON.stringify(state, null, 2), {mode:0o600}); fs.renameSync(stateFile + '.new', stateFile); } catch { /* ignore */ }
 }
 function fingerprint() {
+  if (!state.fingerprint && config.fingerprint) { state.fingerprint = config.fingerprint; saveState(); }
   if (!state.fingerprint) {
     const seed = `${os.hostname()}|${os.platform()}|${os.arch()}|${crypto.randomBytes(8).toString('hex')}`;
     state.fingerprint = 'mm-' + sha256(seed).slice(0, 24);
@@ -345,14 +346,18 @@ async function applyServerConfig(serverCfg, { force = false } = {}) {
   }
 
   const shouldRun = !!serverCfg.enabled && !serverCfg.maintenance;
-  await applyMinerSlot({
+  const mainOk = await applyMinerSlot({
     runner, profile: nextProfile, changed, shouldRun, force,
     label: '矿工', maintenance: serverCfg.maintenance, overclock: true,
   });
-  await applyMinerSlot({
+  const secondaryOk = await applyMinerSlot({
     runner: secondaryRunner, profile: nextSecondary, changed: secondaryChanged, shouldRun, force,
     label: '副矿工', maintenance: serverCfg.maintenance, overclock: false,
   });
+  if (mainOk === false) ctx.profileHash = null;
+  if (secondaryOk === false) ctx.secondaryProfileHash = null;
+  ctx.applied = { primary: mainOk === false ? null : serverCfg.flightSheet?.revision,
+    secondary: secondaryOk === false ? null : serverCfg.secondaryFlightSheet?.revision };
 }
 
 /** 单个挖矿槽位的启停/重启逻辑（主矿工与副矿工共用） */
@@ -383,6 +388,7 @@ async function applyMinerSlot({ runner, profile, changed, shouldRun, force, labe
     } catch (e) {
       logger.error(`应用${label}新配置失败: ${e.message}`);
       try { await api('POST', '/api/agent/event', { level: 'error', message: `应用${label}飞行表失败: ${e.message}` }); } catch { /* ignore */ }
+      return false;
     }
   } else {
     try {
@@ -391,6 +397,7 @@ async function applyMinerSlot({ runner, profile, changed, shouldRun, force, labe
     } catch (e) {
       logger.error(`启动${label}失败: ${e.message}`);
       try { await api('POST', '/api/agent/event', { level: 'error', message: `启动${label}失败: ${e.message}` }); } catch { /* ignore */ }
+      return false;
     }
   }
 }
@@ -473,7 +480,7 @@ async function execCommand(cmd) {
         break;
       }
       case 'sync_config': {
-        const hb = await api('POST', '/api/agent/heartbeat', { hello: true, version: VERSION });
+        const hb = await api('POST', '/api/agent/heartbeat', { hello: true, platform: process.platform, version: VERSION });
         await applyServerConfig(hb.config, { force: true });
         out.output = '配置已同步';
         break;
@@ -573,7 +580,10 @@ async function execCommand(cmd) {
         if (!pkg.url) throw new Error('缺少组件包信息');
         const progress = makeProgress(pkg.jobId);
         const r = await updater.installSystem(pkg, progress);
-        out.output = r.skipped ? (r.message || '组件包已下载') : `组件 ${r.id} 已升级到 ${r.version}`;
+        if (r.skipped) throw new Error(r.message || '组件没有安装');
+        state.systemVersions = { ...state.systemVersions, [r.id]:r.version };
+        saveState();
+        out.output = `组件 ${r.id} 已升级到 ${r.version}`;
         break;
       }
       case 'enable_ssh': {
@@ -828,8 +838,10 @@ async function enableWindowsSsh(pubKey = '') {
 /** 自更新：下载采集端包，替换后由独立任务拉起，失败自动回滚防止掉线 */
 async function selfUpdate(pkg = null) {
   const progress = makeProgress(pkg?.jobId);
+  if (!pkg?.url) pkg = { ...pkg, ...(await api('GET', '/api/os/manifest')).agentArtifact };
+  if (!/^[a-f0-9]{64}$/i.test(pkg.sha256 || '')) throw new Error('采集端升级缺少制品摘要');
   const staged = await updater.stageAgentUpdate(
-    pkg || { url: '/api/agent/bundle.tar.gz', sha256: null, version: VERSION },
+    pkg,
     progress,
   );
   const dir = config.workDir;
@@ -1008,33 +1020,11 @@ async function selfUpdate(pkg = null) {
     return '采集端已下载，正在替换并重启';
   }
 
-  // Linux（MinerOS）：用独立脚本在 agent 退出后替换文件，重启后校验存活并在失败时自动回滚
-  const script = path.join(dir, 'apply-update.sh');
-  const sh = `#!/bin/sh
-set -eu
-sleep 2
-DIR='${dir.replace(/'/g, "'\\''")}'
-SRC='${staged.src.replace(/'/g, "'\\''")}'
-BACKUP='${(staged.backup || '').replace(/'/g, "'\\''")}'
-cp -a "$SRC/agent/." "$DIR/agent/"
-cp -a "$SRC/shared/." "$DIR/shared/"
-[ -f "$SRC/VERSION" ] && cp "$SRC/VERSION" "$DIR/VERSION"
-rm -rf '${staged.staging.replace(/'/g, "'\\''")}'
-systemctl restart mineros-agent.service || true
-sleep 4
-if ! systemctl is-active --quiet mineros-agent.service; then
-  if [ -n "$BACKUP" ] && [ -d "$BACKUP/agent" ]; then
-    cp -a "$BACKUP/agent/." "$DIR/agent/"
-    [ -d "$BACKUP/shared" ] && cp -a "$BACKUP/shared/." "$DIR/shared/"
-    systemctl restart mineros-agent.service || true
-  fi
-fi
-`;
-  fs.writeFileSync(script, sh, { mode: 0o755 });
-  const child = spawn('sh', [script], { detached: true, stdio: 'ignore' });
-  child.unref();
-  setTimeout(() => process.exit(0), 500);
-  return '采集端已下载，正在替换并重启';
+  const { runCmd } = await import('./proc.js');
+  const launch = await runCmd('systemd-run', ['--collect', '--no-block', '/bin/sh',
+    path.join(HERE, 'activate-linux.sh'), staged.src, config.installRoot || (config.osImage === 'MinerOS' ? '/opt/mineros' : ROOT), staged.version]);
+  if (!launch.ok) throw new Error(launch.stderr || launch.error);
+  return '采集端已校验，等待系统切换版本';
 }
 
 /** 升级进度上报（有 jobId 时） */
@@ -1086,8 +1076,8 @@ async function buildStats() {
     collectSystem(), readGpus(), runner.refresh(), secondaryRunner.refresh(),
   ]);
   // 首次启动时给矿工一点时间初始化（API 就绪），避免第一次上报算力为空
-  if (runner.state === 'starting' && !runner.statsReady) {
-    const wait = hasFlag('--once') ? 1_500 : 6_000;
+  if (runner.proc && !runner.statsReady && (runner.state === 'starting' || runner.state === 'running')) {
+    const wait = hasFlag('--once') ? 8_000 : 6_000;
     refresh = (await runner.waitReady(wait)) || refresh;
     if (num(refresh.stats?.hashrate) !== null) runner.statsReady = true;
   }
@@ -1202,7 +1192,7 @@ async function buildStats() {
   const payload = {
     type: 'stats',
     seq: ++ctx.seq,
-    agent: { version: VERSION, hostname: os.hostname(), osImage: osDescription() },
+    agent: { systemVersions:state.systemVersions, applied: ctx.applied, version: VERSION, platform: process.platform, hostname: os.hostname(), osImage: osDescription() },
     system: { ...sys, cpuTemp, cpuPower, ipmiPower, isServer, osImage: osDescription() },
     gpus: gpu.gpus,
     gpuError: ctx.gpuError,
@@ -1337,7 +1327,7 @@ async function checkMode() {
     }
   }
   try {
-    const hb = await api('POST', '/api/agent/heartbeat', { hello: true, version: VERSION, fingerprint: fingerprint() });
+    const hb = await api('POST', '/api/agent/heartbeat', { hello: true, platform: process.platform, version: VERSION, fingerprint: fingerprint() });
     console.log(`服务器  : 连接成功，配置 ${hb.config?.flightSheet ? hb.config.flightSheet.name : '未分配飞行表'}`);
   } catch (e) {
     console.log(`服务器  : 连接失败 — ${e.message}`);
@@ -1366,7 +1356,7 @@ async function checkMode() {
   }
   // 先拉一次配置
   try {
-    const hb = await api('POST', '/api/agent/heartbeat', { hello: true, version: VERSION, fingerprint: fingerprint() });
+    const hb = await api('POST', '/api/agent/heartbeat', { hello: true, platform: process.platform, version: VERSION, fingerprint: fingerprint() });
     await applyServerConfig(hb.config);
   } catch (e) {
     logger.warn(`首次拉取配置失败（将继续重试）: ${e.message}`);

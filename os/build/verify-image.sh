@@ -42,14 +42,14 @@ if command -v xorriso >/dev/null 2>&1; then
 fi
 SQ="$(find "$WORK/iso" -name 'filesystem.squashfs' | head -n1)"
 if [ -z "$SQ" ]; then
-  warn "无法从 ISO 提取 squashfs（缺少 xorriso 或镜像结构不同），跳过内容检查"
+  bad "无法从 ISO 提取 squashfs（缺少 xorriso 或镜像结构不同），跳过内容检查"
   exit "$FAIL"
 fi
 ok "找到 $(basename "$SQ")（$(du -h "$SQ" | cut -f1)）"
 
 LIST="$WORK/list.txt"
 if ! unsquashfs -l "$SQ" > "$LIST.raw" 2>/dev/null; then
-  warn "unsquashfs 不可用，跳过内容检查"
+  bad "unsquashfs 不可用，跳过内容检查"
   exit "$FAIL"
 fi
 sed 's|^squashfs-root||' "$LIST.raw" > "$LIST"
@@ -71,13 +71,14 @@ check_file "/etc/systemd/system/mineros-firstboot.service"
 check_file "/etc/systemd/system/mineros-console.service"
 check_file "/etc/systemd/system/mineros-panel.service"
 check_file "/etc/systemd/system/mineros-update.timer"
-check_file "/etc/mineros-release"
+check_file "/opt/mineros/tools/configure.mjs"
+check_file "/opt/mineros/agent/activate-linux.sh"
 check_file "/etc/mineros/version"
 
 # ---------- 3. systemd 单元语法 ----------
 echo "== systemd 单元 =="
 for unit in mineros-agent.service mineros-firstboot.service mineros-console.service mineros-panel.service mineros-update.service mineros-update.timer; do
-  if unsquashfs -cat "$SQ" "/etc/systemd/system/$unit" 2>/dev/null > "$WORK/unit" && [ -s "$WORK/unit" ]; then
+  if unsquashfs -cat "$SQ" "etc/systemd/system/$unit" 2>/dev/null > "$WORK/unit" && [ -s "$WORK/unit" ]; then
     if grep -q '^\[' "$WORK/unit" && grep -qE '^(Description|ExecStart)=' "$WORK/unit"; then
       ok "$unit 格式正确"
     else

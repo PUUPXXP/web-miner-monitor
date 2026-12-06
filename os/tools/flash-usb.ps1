@@ -75,9 +75,11 @@ if ($targetSizeGb -lt 8) { Write-Host '[WARN] USB is smaller than 8 GB, 16 GB+ r
 if ($target.IsSystem -or $target.IsBoot) { Fail 'Refusing to touch the system disk.' }
 
 # -KeepConfig：重刷前先备份 U 盘上的 rig.conf（整镜像升级时保留矿机身份）
+if ($RigConf -and -not (Test-Path -LiteralPath $RigConf -PathType Leaf)) { Fail "Missing rig.conf: $RigConf" }
 $savedRigConf = $null
 if ($KeepConfig) {
-  $existingVol = @(Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Removable' -and $_.DriveLetter -ne $null }) | Select-Object -First 1
+  $existingVol = Get-Partition -DiskNumber $target.Number | Get-Volume -ErrorAction SilentlyContinue |
+    Where-Object { $_.DriveLetter -and (Test-Path "$($_.DriveLetter):\rig.conf") } | Select-Object -First 1
   if ($existingVol) {
     $candidate = "$($existingVol.DriveLetter):\rig.conf"
     if (Test-Path $candidate) {
@@ -148,38 +150,11 @@ try {
 Start-Sleep -Seconds 2
 "select disk $($target.Number)`nrescan" | diskpart | Out-Null
 
-if ($RigConf) {
-  if (-not (Test-Path $RigConf)) { Fail "rig.conf not found: $RigConf" }
-  Write-Step 'Copying rig.conf to the USB drive...'
-  Start-Sleep -Seconds 2
-  $volumes = @(Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Removable' })
-  if ($volumes.Count -eq 0) {
-    Write-Host '   [WARN] No drive letter found. Copy rig.conf to the USB root manually.' -ForegroundColor Yellow
-  } else {
-    $vol = $volumes | Select-Object -First 1
-    Copy-Item $RigConf ("$($vol.DriveLetter):\rig.conf") -Force
-    Write-Host "   rig.conf written to $($vol.DriveLetter):\rig.conf" -ForegroundColor Green
-  }
+$configSource = if ($RigConf) { $RigConf } else { $savedRigConf }
+if ($configSource) {
+  & "$PSScriptRoot\provision-usb.ps1" -DriveNumber $target.Number -RigConf $configSource -Force
+  if ($savedRigConf) { Remove-Item -LiteralPath $savedRigConf -Force }
+} else {
+  Write-Host "Run provision-usb.ps1 -DriveNumber $($target.Number) -Server <server-url> before boot."
 }
-
-# 恢复 -KeepConfig 备份
-if ($savedRigConf) {
-  Write-Step 'Restoring the previous rig.conf...'
-  Start-Sleep -Seconds 2
-  $vol = @(Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Removable' }) | Select-Object -First 1
-  if ($vol) {
-    Copy-Item $savedRigConf ("$($vol.DriveLetter):\rig.conf") -Force
-    Write-Host "   rig.conf restored to $($vol.DriveLetter):\rig.conf" -ForegroundColor Green
-    Remove-Item $savedRigConf -Force -ErrorAction SilentlyContinue
-  } else {
-    Write-Host "   [WARN] Could not restore rig.conf automatically. Backup kept at: $savedRigConf" -ForegroundColor Yellow
-  }
-}
-
-Write-Host ''
-Write-Host 'DONE' -ForegroundColor Green
-Write-Host ''
-Write-Host 'Next steps:' -ForegroundColor Cyan
-Write-Host '  1. Boot the mining rig from this USB (set USB first in BIOS, or press F12/F8).'
-Write-Host '  2. On first boot, rig.conf is picked up and the rig registers with the server.'
-Write-Host '  3. The console shows the rig IP; open http://<IP>:4000 for the local dashboard.'
+Write-Host 'Keep the USB connected while the rig is running.'

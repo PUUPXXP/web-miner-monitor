@@ -13,7 +13,8 @@ const PASS = process.env.MM_ADMIN_PASSWORD || 'admin12345';
 const NODE = process.execPath;
 const RIG_NAME = 'UPDATE-E2E-RIG';
 const WORK = path.join(ROOT, 'tests', '.work-update');
-const TGZ = path.join(WORK, 'xmrig-9.9.9-win64.tar.gz');
+const executable = process.platform === 'win32' ? 'xmrig.exe' : 'xmrig';
+const TGZ = path.join(WORK, 'xmrig-9.9.9.tar.gz');
 
 let cookie = '';
 const log = (...a) => console.log('·', ...a);
@@ -33,16 +34,6 @@ async function api(method, p, body) {
   let json; try { json = JSON.parse(text); } catch { json = { _raw: text }; }
   if (!r.ok) throw new Error(`${method} ${p} -> ${r.status} ${text.slice(0, 300)}`);
   return json;
-}
-
-function makePackage() {
-  fs.rmSync(WORK, { recursive: true, force: true });
-  fs.mkdirSync(path.join(WORK, 'pkg', 'xmrig-9.9.9'), { recursive: true });
-  fs.writeFileSync(path.join(WORK, 'pkg', 'xmrig-9.9.9', 'xmrig.exe'), 'FAKE XMRIG 9.9.9 FOR E2E');
-  fs.writeFileSync(path.join(WORK, 'pkg', 'xmrig-9.9.9', 'VERSION'), '9.9.9');
-  // Windows 自带 tar（bsdtar）
-  const { execFileSync } = require('node:child_process');
-  return path.join(WORK, 'pkg');
 }
 
 async function main() {
@@ -66,7 +57,9 @@ async function main() {
   const packDir = path.join(WORK, 'pkg');
   fs.rmSync(packDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(packDir, 'xmrig-9.9.9'), { recursive: true });
-  fs.writeFileSync(path.join(packDir, 'xmrig-9.9.9', 'xmrig.exe'), 'FAKE XMRIG 9.9.9 FOR E2E');
+  for (const name of ['xmrig', 'xmrig.exe']) {
+    fs.writeFileSync(path.join(packDir, 'xmrig-9.9.9', name), 'FAKE XMRIG 9.9.9 FOR E2E');
+  }
   const tar = spawn('tar', ['-czf', TGZ, '-C', packDir, 'xmrig-9.9.9'], { stdio: 'ignore' });
   await new Promise((res) => tar.on('exit', res));
   assert(fs.existsSync(TGZ), '测试升级包已生成');
@@ -76,9 +69,9 @@ async function main() {
   fd.append('kind', 'miner');
   fd.append('id', 'xmrig');
   fd.append('version', '9.9.9');
-  fd.append('platform', 'win32');
+  fd.append('platform', 'any');
   fd.append('notes', 'E2E 测试包');
-  fd.append('file', new Blob([fs.readFileSync(TGZ)]), 'xmrig-9.9.9-win64.tar.gz');
+  fd.append('file', new Blob([fs.readFileSync(TGZ)]), path.basename(TGZ));
   const up = await fetch(BASE + '/api/updates/upload', { method: 'POST', headers: { cookie }, body: fd });
   const upBody = await up.json();
   assert(up.ok, `上传升级包（${up.status}）`);
@@ -127,9 +120,12 @@ async function main() {
 
   // ── 6. 校验安装结果 ──
   const cur = path.join(minerRoot, 'xmrig', 'current.txt');
-  const installed = fs.existsSync(cur) ? fs.readFileSync(cur, 'utf8').trim() : null;
-  const exe = path.join(minerRoot, 'xmrig', '9.9.9', 'xmrig.exe');
-  assert(installed === '9.9.9', `current.txt = ${installed}`);
+  const link = path.join(minerRoot, 'xmrig', 'current');
+  const installed = process.platform !== 'win32' && fs.existsSync(link)
+    ? path.basename(fs.realpathSync(link))
+    : fs.existsSync(cur) ? fs.readFileSync(cur, 'utf8').trim() : null;
+  const exe = path.join(minerRoot, 'xmrig', '9.9.9', executable);
+  assert(installed === '9.9.9', `当前版本 = ${installed}`);
   assert(fs.existsSync(exe), '可执行文件已落盘');
   assert(fs.existsSync(path.join(minerRoot, 'xmrig', 'version.json')), 'version.json 已写入');
 

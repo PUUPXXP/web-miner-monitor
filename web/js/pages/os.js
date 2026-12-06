@@ -320,12 +320,12 @@ export function OsPage(root) {
         h('div', { class: 'logview' },
           '# 1. 控制台下载新 ISO\n' +
           '#    「系统镜像」页 → 下载 ISO\n\n' +
-          '# 2. Windows 上重刷 U 盘（会自动保留 U 盘里的 rig.conf）\n' +
+          '# 2. Windows 上重刷 U 盘（先备份 MINERDATA 分区，包括 mineros-data.ext4）\n' +
           '.\\os\\tools\\flash-usb.ps1 -Iso .\\os\\dist\\mineros-1.0.0-amd64.iso -KeepConfig\n\n' +
           '# 3. 矿机关机 → 插 U 盘 → 开机\n' +
-          '#    数据分区 MINEROS-DATA 会自动挂载，矿机身份/配置/矿工版本都保留\n\n' +
+          '#    启动前将备份的持久化文件恢复到新盘的 MINERDATA 分区\n\n' +
           '# 4. 老 U 盘可以留着做应急备用盘'),
-        h('div', { class: 'hint mt-14' }, '矿机身份、飞行表绑定、已安装的矿工版本都在数据分区 / 服务器上，重刷不会丢。'),
+        h('div', { class: 'hint mt-14' }, 'KeepConfig 仅保存 rig.conf。设备身份与已安装版本需要另行备份持久化文件。'),
       ),
       footer: h('div', { class: 'btn-row' }, h('button', { class: 'btn', onclick: () => document.querySelector('.modal-backdrop')?.remove() }, '知道了')),
     });
@@ -395,10 +395,10 @@ export function OsPage(root) {
         h('li', {}, '下载 ISO（或在本机 Linux/WSL2 用 ', h('code', {}, 'os/build/build.sh'), ' 自行构建）'),
         h('li', {}, 'Windows 管理员 PowerShell 运行 ', h('code', {}, 'os\\tools\\flash-usb.ps1 -Iso <ISO路径>'),
           '，选择 U 盘后自动烧录（会清空 U 盘）'),
-        h('li', {}, '下载对应矿机的 rig.conf 放到 U 盘根目录，插到矿机从 U 盘启动'),
+        h('li', {}, '运行 provision-usb.ps1 -DriveNumber <盘号> -RigConf <配置文件>，创建可写分区后从这只 U 盘启动'),
       ),
       h('div', { class: 'mt-14 dim', style: { fontSize: '12.5px' } },
-        '首次启动约 30 秒：读取 rig.conf → 注册矿机 → 下载并启动矿工 → 屏幕显示 IP。也可以只烧 ISO、不写 rig.conf，让矿机自动注册到「待分组」。'),
+        '自动注册也需要服务器地址。首次启动会初始化可写区，之后持续使用同一只 U 盘。'),
     );
   }
 

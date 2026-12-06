@@ -94,7 +94,7 @@ export class Auth {
     if (!token) return null;
     const s = this.db.sessionUser(token);
     if (!s) return null;
-    return { id: s.user_id, username: s.username, role: s.role, sessionToken: token };
+    return { id: s.user_id, username: s.username, role: s.role };
   }
 
   sessionCookie(token) {
@@ -107,9 +107,10 @@ export class Auth {
   }
 
   /** WebSocket 升级时校验浏览器会话 */
-  verifyWs(req) {
+  wsSession(req) {
     const { token } = parseAuth(req);
-    return !!this.db.sessionUser(token);
+    const session = this.db.sessionUser(token);
+    return session && { token, userId: session.user_id, expiresAt: session.expires_at };
   }
 
   /** 采集端校验：返回 rig 行或 null */

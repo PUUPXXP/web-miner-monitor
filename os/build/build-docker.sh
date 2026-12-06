@@ -13,7 +13,7 @@ IMAGE="mineros-builder:1.0"
 docker info >/dev/null 2>&1 || { echo "Docker 未运行"; exit 1; }
 
 echo "== 构建构建器镜像 =="
-docker build -q -t "$IMAGE" -f - "$PROJECT_DIR" <<'DOCKERFILE'
+docker build --platform linux/amd64 -q -t "$IMAGE" -f - "$PROJECT_DIR" <<'DOCKERFILE'
 FROM debian:12
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -26,7 +26,7 @@ WORKDIR /work
 DOCKERFILE
 
 echo "== 运行构建 =="
-docker run --rm --privileged \
+docker run --platform linux/amd64 --rm --privileged \
   -v "$PROJECT_DIR":/work \
   -w /work \
   "$IMAGE" \

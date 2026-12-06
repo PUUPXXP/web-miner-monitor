@@ -158,7 +158,7 @@ export class OsImage {
       `SERVER_URL=${String(serverUrl).replace(/\/+$/, '')}`,
       `RIG_NAME=${rig.name}`,
       'ALLOW_REBOOT=true',
-      'ALLOW_RUN=true',
+      'ALLOW_RUN=false',
     ];
     if (rig.coin) lines.push(`# 币种: ${rig.coin}`);
     if (token) {
@@ -173,18 +173,33 @@ export class OsImage {
   /** 打包采集端（tar.gz，供 MinerOS 首启离线安装）
    *  内容为 agent/* 与 shared/*（不带顶层目录），首启解压到 /opt/mineros 即可
    */
+  builtinArtifact() {
+    if (this.builtin) return this.builtin;
+    const bytes = this.agentTarball();
+    const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+    const dir = path.join(this.dataDir, 'agent-artifacts');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, sha256);
+    const tmp = file + '.' + crypto.randomUUID();
+    fs.writeFileSync(tmp, bytes);
+    fs.renameSync(tmp, file);
+    this.builtin = { sha256, size: bytes.length, version: AGENT_VERSION,
+      url: '/api/agent/bundle.tar.gz?sha256=' + sha256 };
+    return this.builtin;
+  }
+
   agentTarball() {
     const agentDir = path.join(this.projectRoot, 'agent');
     const sharedDir = path.join(this.projectRoot, 'shared');
     const files = {};
     const skip = /(^|\/)(agent-state\.json|config\.json|logs\/|node_modules\/|\.log$|\.md$)/;
     const add = (dir, prefix) => {
-      for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+      for (const f of fs.readdirSync(dir, { withFileTypes: true }).sort((a,b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)) {
         const rel = `${prefix}${f.name}`;
-        if (skip.test(rel)) continue;
+        if (f.name.startsWith('.') || skip.test(rel)) continue;
         const full = path.join(dir, f.name);
-        if (f.isDirectory()) add(full, `${rel}/`);
-        else files[rel] = fs.readFileSync(full);
+        if (f.isDirectory() && rel === 'agent/platform') add(full, rel+'/');
+        else if (f.isFile() && /\.(js|sh)$/.test(f.name)) files[rel] = fs.readFileSync(full);
       }
     };
     add(agentDir, 'agent/');
@@ -212,7 +227,7 @@ export function makeTarGz(files, prefix = '') {
     header.write('0000000\0', 108);          // uid
     header.write('0000000\0', 116);          // gid
     header.write(data.length.toString(8).padStart(11, '0') + '\0', 124);
-    header.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0', 136);
+    header.write('00000000000' + '\0', 136);
     header.write('        ', 148);           // checksum placeholder
     header.write('0', 156);                  // typeflag: regular
     header.write('ustar\0', 257);

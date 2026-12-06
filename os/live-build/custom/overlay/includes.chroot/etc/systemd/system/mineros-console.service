@@ -1,6 +1,7 @@
 [Unit]
+Requires=mineros-firstboot.service
 Description=MinerOS local web console (http://<rig-ip>:4000)
-After=network-online.target
+After=network-online.target mineros-firstboot.service
 Wants=network-online.target
 
 [Service]

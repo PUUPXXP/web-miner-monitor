@@ -52,7 +52,7 @@ export class LineChart {
     const plotH = hgt - padding.t - padding.b;
     if (plotW <= 10 || plotH <= 10) return;
     const points = this.opts.points || [];
-    const series = (this.opts.series || []).filter((s) => points.some((p) => Number.isFinite(Number(p[s.key]))));
+    const series = (this.opts.series || []).filter((s) => points.some((p) => Number.isFinite(Number(p[s.key] ?? NaN))));
     this.geom = { padding, plotW, plotH, w, hgt };
     if (!points.length || !series.length) {
       ctx.fillStyle = 'rgba(167,176,198,.45)';
@@ -70,7 +70,7 @@ export class LineChart {
       const vals = [];
       for (const s of series.filter((s) => (s.yAxis || 0) === i)) {
         for (const p of points) {
-          const v = Number(p[s.key]);
+          const v = Number(p[s.key] ?? NaN);
           if (Number.isFinite(v)) vals.push(v);
         }
       }
@@ -120,36 +120,46 @@ export class LineChart {
     // 绘制每条曲线
     for (const s of series) {
       const axis = s.yAxis || 0;
-      const pts = points
-        .map((p) => ({ x: X(Number(p[this.opts.xKey])), y: Y(Number(p[s.key]) || 0, axis), v: Number(p[s.key]) }))
-        .filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
-      if (!pts.length) continue;
-      if (s.fill !== false) {
-        const grad = ctx.createLinearGradient(0, padding.t, 0, padding.t + plotH);
-        grad.addColorStop(0, hexA(s.color, 0.26));
-        grad.addColorStop(1, hexA(s.color, 0.01));
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, padding.t + plotH);
-        for (const p of pts) ctx.lineTo(p.x, p.y);
-        ctx.lineTo(pts[pts.length - 1].x, padding.t + plotH);
-        ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
+      const segments = [];
+      let segment = [];
+      let previous;
+      for (const p of points) {
+        const ts = Number(p[this.opts.xKey]);
+        const v = Number(p[s.key] ?? NaN);
+        if (!Number.isFinite(v) || ts-previous > (this.opts.maxGapMs || Infinity)) segment = [];
+        previous = ts;
+        if (!Number.isFinite(v)) continue;
+        if (!segment.length) segments.push(segment);
+        segment.push({x:X(ts),y:Y(v,axis)});
       }
-      ctx.beginPath();
-      pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = 1.8;
-      ctx.lineJoin = 'round';
-      ctx.stroke();
-      if (pts.length > 40) {
-        // 点太多时不画点
-      } else {
-        ctx.fillStyle = s.color;
-        for (const p of pts) {
+      for (const pts of segments) {
+        if (s.fill !== false) {
+          const grad = ctx.createLinearGradient(0, padding.t, 0, padding.t + plotH);
+          grad.addColorStop(0, hexA(s.color, 0.26));
+          grad.addColorStop(1, hexA(s.color, 0.01));
           ctx.beginPath();
-          ctx.arc(p.x, p.y, 2.1, 0, Math.PI * 2);
+          ctx.moveTo(pts[0].x, padding.t + plotH);
+          for (const p of pts) ctx.lineTo(p.x, p.y);
+          ctx.lineTo(pts[pts.length - 1].x, padding.t + plotH);
+          ctx.closePath();
+          ctx.fillStyle = grad;
           ctx.fill();
+        }
+        ctx.beginPath();
+        pts.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 1.8;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+        if (pts.length > 40) {
+          // 点太多时不画点
+        } else {
+          ctx.fillStyle = s.color;
+          for (const p of pts) {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 2.1, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
       }
     }
@@ -180,7 +190,7 @@ export class LineChart {
     const d = new Date(Number(best[this.opts.xKey]));
     const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
     const lines = this.series.map((s) => {
-      const v = Number(best[s.key]);
+      const v = Number(best[s.key] ?? NaN);
       return `${s.label}: ${Number.isFinite(v) ? fmtTip(v) : '—'}${s.unit || ''}`;
     });
     this.tip.innerHTML = `<div style="color:var(--text-3);margin-bottom:2px">${time}</div>${lines.join('<br>')}`;

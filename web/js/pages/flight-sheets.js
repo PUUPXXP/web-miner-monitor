@@ -250,7 +250,7 @@ export function FlightSheetsPage(root, props = {}) {
       const inp = h('input', { class: 'input', type: 'number', value: value ?? '', oninput: (e) => set(e.target.value === '' ? null : Number(e.target.value)) });
       return h('div', { class: 'field' }, h('label', {}, label), inp);
     }
-    function save() {
+    async function save() {
       if (!name.value.trim()) return toast('请填写名称', 'err');
       const body = {
         id: state.id,
@@ -269,6 +269,21 @@ export function FlightSheetsPage(root, props = {}) {
           autoStart: autoStart.checked,
         },
       };
+      if (state.id) {
+        try {
+          const before = data.flightSheets.find(s=>s.id===state.id);
+          const delta = [];
+          function compare(a,b,key) {
+            if (a && b && typeof a==='object' && typeof b==='object') {
+              for (const k of new Set([...Object.keys(a),...Object.keys(b)])) compare(a[k],b[k],key ? key+'.'+k : k);
+            } else if (a!==b) delta.push(key + '：' + String(a ?? '空') + ' → ' + String(b ?? '空'));
+          }
+          compare({name:before.name,coin:before.coin,config:before.config,isDefault:!!before.is_default},
+            {name:body.name,coin:body.coin,config:body.config,isDefault:body.isDefault},'');
+          const rigs=(await api.rigs()).rigs.filter(r=>r.flight_sheet_id===state.id || r.secondary_flight_sheet_id===state.id);
+          if (!await confirmDialog({title:'确认飞行表变更',message:delta.join('；') + '。影响矿机：' + (rigs.map(r=>r.name).join('、') || '无'),okText:'保存并下发'})) return;
+        } catch(e) { return toast(e.message,'err'); }
+      }
       api.saveFlightSheet(body).then(async () => {
         toast('飞行表已保存', 'ok');
         editing = null;

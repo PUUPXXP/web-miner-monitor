@@ -1,44 +1,20 @@
 #!/bin/sh
-# ============================================================
-# MinerOS 采集端自动更新：从控制台下载最新采集端包
-# 版本比较：/opt/mineros/VERSION vs 服务器 /api/os/manifest
-# ============================================================
 set -eu
-LOG=/var/log/mineros-update.log
-exec >>"$LOG" 2>&1
-echo "=== update $(date -Is) ==="
-
-CFG=/etc/mineros/agent.json
-[ -f "$CFG" ] || { echo "缺少 $CFG"; exit 0; }
-
-SERVER="$(python3 -c 'import json;print(json.load(open("/etc/mineros/agent.json"))["serverUrl"])' 2>/dev/null || true)"
-TOKEN="$(python3 -c 'import json;print(json.load(open("/etc/mineros/agent.json")).get("token",""))' 2>/dev/null || true)"
-[ -n "$SERVER" ] || { echo "未配置服务器"; exit 0; }
-
-MANIFEST="$SERVER/api/os/manifest"
-TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
-
-if ! curl -fsSL --max-time 20 "$MANIFEST" -o "$TMP/manifest.json"; then
-  echo "manifest 获取失败（离线？）"
-  exit 0
-fi
-
-LATEST="$(python3 -c 'import json;print(json.load(open("'$TMP'/manifest.json")).get("agentVersion",""))' 2>/dev/null || true)"
-CURRENT="$(cat /opt/mineros/VERSION 2>/dev/null || echo 0)"
-echo "当前 $CURRENT / 最新 $LATEST"
-[ "$LATEST" = "$CURRENT" ] && { echo "已是最新"; exit 0; }
-
-# 新版本：下载 agent 包，校验后替换
-if curl -fsSL --max-time 120 -H "x-rig-token: $TOKEN" "$SERVER/api/agent/bundle" -o "$TMP/agent.zip"; then
-  mkdir -p "$TMP/x"
-  ( cd "$TMP/x" && unzip -q ../agent.zip )
-  [ -f "$TMP/x/agent/agent.js" ] || { echo "包内容异常"; exit 1; }
-  cp -a "$TMP/x/agent/." /opt/mineros/agent/
-  cp -a "$TMP/x/shared/." /opt/mineros/shared/
-  echo "$LATEST" > /opt/mineros/VERSION
-  systemctl restart mineros-agent.service || true
-  echo "已更新到 $LATEST"
-else
-  echo "下载失败"
-fi
+umask 077
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cfg=/etc/mineros/agent.json
+field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$1" "$2"; }
+server=$(field "$cfg" serverUrl)
+token=$(field "$cfg" token)
+[ -n "$token" ] || token=$(field /var/lib/mineros/agent-state.json token)
+curl -fsS --max-time 20 "$server/api/os/manifest" -o "$tmp/manifest"
+python3 -c 'import json,sys;json.dump(json.load(open(sys.argv[1]))["agentArtifact"],sys.stdout)' "$tmp/manifest" > "$tmp/artifact"
+version=$(field "$tmp/artifact" version)
+[ "$version" != "$(cat /opt/mineros/VERSION)" ] || exit 0
+url=$(field "$tmp/artifact" url)
+case "$url" in /api/agent/bundle.tar.gz\?sha256=*) ;; *) exit 1;; esac
+curl -fsS --max-time 120 -H "x-rig-token: $token" "$server$url" -o "$tmp/agent.tgz"
+printf '%s  %s\n' "$(field "$tmp/artifact" sha256)" "$tmp/agent.tgz" | sha256sum -c -
+tar -xzf "$tmp/agent.tgz" -C "$tmp"
+/bin/sh /opt/mineros/agent/activate-linux.sh "$tmp" /opt/mineros "$version"

@@ -25,6 +25,23 @@ async function request(method, path, body) {
   return json;
 }
 
+async function submitBatch(path, body) {
+  const key = 'batch:' + path + ':' + JSON.stringify(body);
+  let id = sessionStorage.getItem(key);
+  if (!id) {
+    id = Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2,'0')).join('');
+    sessionStorage.setItem(key,id);
+  }
+  try {
+    const result = await request('POST',path,{...body,requestId:id});
+    sessionStorage.removeItem(key);
+    return result;
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500) sessionStorage.removeItem(key);
+    throw e;
+  }
+}
+
 export const api = {
   get: (p) => request('GET', p),
   post: (p, b) => request('POST', p, b ?? {}),
@@ -47,8 +64,8 @@ export const api = {
   deleteRig: (id) => request('DELETE', `/api/rigs/${id}`),
   rotateToken: (id) => request('POST', `/api/rigs/${id}/rotate-token`, {}),
   command: (id, type, payload) => request('POST', `/api/rigs/${id}/command`, { type, payload }),
-  fleetCommand: (type, ids) => request('POST', '/api/fleet/command', { type, ids }),
-  bulk: (ids, action, data) => request('POST', '/api/rigs/bulk', { ids, action, ...data }),
+  fleetCommand: (type, ids) => submitBatch('/api/fleet/command', { type, ids }),
+  bulk: (ids, action, data) => submitBatch('/api/rigs/bulk', { ids, action, ...data }),
   installScript: (id) => request('GET', `/api/rigs/${id}/install`),
   commands: () => request('GET', '/api/commands'),
 
@@ -91,6 +108,6 @@ export const api = {
 
   // 在线升级
   updates: () => request('GET', '/api/updates'),
-  pushUpdate: (data) => request('POST', '/api/updates/push', data),
-  deleteUpdate: (kind, id, version) => request('DELETE', `/api/updates/${kind}/${encodeURIComponent(id)}/${encodeURIComponent(version)}`),
+  pushUpdate: (data) => submitBatch('/api/updates/push', data),
+  deleteUpdate: (kind, id, version, platform) => request('DELETE', `/api/updates/${kind}/${encodeURIComponent(id)}/${encodeURIComponent(version)}?platform=${encodeURIComponent(platform)}`),
 };

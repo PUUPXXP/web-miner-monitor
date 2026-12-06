@@ -116,7 +116,7 @@ export function UpdatesPage(root) {
   async function removePackage(it) {
     const ok = await confirmDialog({ title: '删除升级包', message: `删除 ${it.kind}/${it.id}@${it.version}？已安装的矿机不受影响。`, okText: '删除' });
     if (!ok) return;
-    try { await api.deleteUpdate(it.kind, it.id, it.version); toast('已删除', 'ok'); await load(); } catch (e) { toast(e.message, 'err'); }
+    try { await api.deleteUpdate(it.kind, it.id, it.version, it.platform); toast('已删除', 'ok'); await load(); } catch (e) { toast(e.message, 'err'); }
   }
 
   function pushDialog(pkg = null) {
@@ -133,9 +133,9 @@ export function UpdatesPage(root) {
     const pkgSel = h('select', { class: 'select' });
     const fillPkgs = () => {
       const kind = kindSel.value;
-      const list = (data.status?.packages?.[kind] || []);
+      const list = pkg ? [pkg] : (data.all || []).filter((it) => it.kind === kind);
       clear(pkgSel);
-      for (const p of list) pkgSel.appendChild(h('option', { value: `${p.id}@${p.version}`, selected: pkg && pkg.id === p.id && pkg.version === p.version }, `${p.id} v${p.version}`));
+      for (const p of list) pkgSel.appendChild(h('option', { value: `${p.id}@${p.version}@${p.platform}`, selected: pkg && pkg.id === p.id && pkg.version === p.version }, `${p.id} v${p.version} (${p.platform})`));
       if (!list.length) pkgSel.appendChild(h('option', { value: '' }, '（没有可用升级包）'));
     };
     kindSel.addEventListener('change', fillPkgs);
@@ -143,10 +143,15 @@ export function UpdatesPage(root) {
 
     const checks = rigs.map((r) => {
       const cb = h('input', { type: 'checkbox', checked: !pkg, style: { width: '17px', height: '17px', accentColor: 'var(--accent)' } });
-      return { rig: r, cb, el: h('label', { class: 'flex', style: { padding: '5px 0', cursor: 'pointer', gap: '10px' } }, cb, h('span', { style: { flex: '1' } }, r.name), coinTag(r.coin), r.online ? h('span', { class: 'badge badge-ok' }, '在线') : h('span', { class: 'badge badge-muted' }, '离线')) };
+      const pilot = h('input',{type:'checkbox',onchange:()=>{if(pilot.checked) cb.checked=true;}});
+      return { rig: r, cb, pilot, el: h('label', { class: 'flex', style: { padding: '5px 0', cursor: 'pointer', gap: '10px' } }, cb, h('span', { style: { flex: '1' } }, r.name), coinTag(r.coin), h('span',{},pilot,' 试升'), r.online ? h('span', { class: 'badge badge-ok' }, '在线') : h('span', { class: 'badge badge-muted' }, '离线')) };
     });
 
+    const wave = h('input',{class:'input',type:'number',min:0,value:1});
+    const observe = h('input',{class:'input',type:'number',min:1,max:3600,value:60});
     body.append(
+      h('label',{},'每批设备数（0 为同时下发）',wave),
+      h('label',{},'健康观察时间（秒）',observe),
       h('div', { class: 'grid-2' },
         h('div', { class: 'field' }, h('label', {}, '升级类型'), kindSel),
         h('div', { class: 'field' }, h('label', {}, '升级包'), pkgSel),
@@ -164,12 +169,12 @@ export function UpdatesPage(root) {
         h('button', {
           class: 'btn btn-primary',
           onclick: async () => {
-            const [targetId, version] = (pkgSel.value || '').split('@');
+            const [targetId, version, platform] = (pkgSel.value || '').split('@');
             if (!kindSel.value || !targetId) return toast('没有可用的升级包', 'err');
             const ids = checks.filter((c) => c.cb.checked).map((c) => c.rig.id);
             try {
-              const r = await api.pushUpdate({ kind: kindSel.value, targetId, version, rigIds: ids });
-              toast(`已下发 ${r.queued} 台矿机`, 'ok');
+              const r = await api.pushUpdate({ kind: kindSel.value, targetId, version, platform, batchSize:Number(wave.value),observeSec:Number(observe.value),pilotIds:checks.filter(c=>c.pilot.checked && c.cb.checked).map(c=>c.rig.id),rigIds: ids });
+              toast(`已下发 ${r.queued} 台矿机${r.skipped?.length ? `，跳过 ${r.skipped.length} 台不匹配的矿机` : ''}`, 'ok');
               result.close();
               tab = 'jobs';
               await load();
@@ -184,15 +189,16 @@ export function UpdatesPage(root) {
   function rigsView() {
     const rigs = data.status?.rigs || [];
     const latestAgent = data.agentVersion;
-    const latestMiner = {};
-    for (const p of data.status?.packages?.miner || []) {
-      const cur = latestMiner[p.id];
-      if (!cur || cmp(cur, p.version) < 0) latestMiner[p.id] = p.version;
-    }
     const card = h('div', { class: 'card pad-0' });
     card.appendChild(h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, h('th', {}, '矿机'), h('th', {}, '系统'), h('th', {}, '采集端'), h('th', {}, '挖矿程序'), h('th', {}, '状态'), h('th', {}, ''))),
       h('tbody', {}, ...rigs.map((r) => {
+        const latestMiner = {};
+        for (const p of data.status?.packages?.miner || []) {
+          if (p.platform !== 'any' && p.platform !== r.platform) continue;
+          const cur = latestMiner[p.id];
+          if (!cur || cmp(cur, p.version) < 0) latestMiner[p.id] = p.version;
+        }
         const miners = Object.entries(r.miners || {});
         const behind = miners.filter(([id, v]) => latestMiner[id] && cmp(v, latestMiner[id]) < 0);
         const agentBehind = r.agent && cmp(r.agent, latestAgent) < 0;
@@ -235,7 +241,11 @@ export function UpdatesPage(root) {
   function jobsView() {
     const jobs = data.jobs || [];
     if (!jobs.length) return h('div', { class: 'card' }, h('div', { class: 'empty' }, h('p', {}, '还没有升级记录')));
-    return h('div', { class: 'card pad-0' }, h('table', { class: 'table' },
+    const paused = [...new Set(jobs.filter(j=>j.rollout_state==='paused').map(j=>j.batch))];
+    return h('div', { class: 'card pad-0' }, ...paused.map(id=>h('button',{class:'btn',onclick:async()=>{
+      if (!await confirmDialog({title:'恢复分批升级',message:'重试当前批次已失败设备，成功设备仅重新观察。确认故障已排除？',okText:'恢复'})) return;
+      try {await api.post('/api/updates/batches/'+id+'/resume',{}); await load();}catch(e){toast(e.message,'err');}
+    }},'恢复暂停的批次 '+id.slice(0,8))), h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, h('th', {}, '时间'), h('th', {}, '矿机'), h('th', {}, '类型'), h('th', {}, '目标'), h('th', {}, '版本'), h('th', {}, '进度'), h('th', {}, '状态'), h('th', {}, '信息'))),
       h('tbody', {}, ...jobs.map((j) => h('tr', {},
         h('td', { class: 'dim mono', style: { fontSize: '11.5px' } }, new Date(j.created_at).toLocaleString('zh-CN', { hour12: false })),
@@ -245,8 +255,8 @@ export function UpdatesPage(root) {
         h('td', { class: 'mono dim' }, j.from_version ? `${j.from_version} → ${j.to_version}` : j.to_version || '—'),
         h('td', { style: { minWidth: '120px' } }, h('div', { class: 'bar' }, h('i', { style: { width: `${j.progress || 0}%` } })),
           h('span', { class: 'dim', style: { fontSize: '11px' } }, `${j.progress || 0}%`)),
-        h('td', {}, jobBadge(j.status)),
-        h('td', { class: 'dim', style: { fontSize: '12px', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' } }, j.message || ''),
+        h('td', {}, j.rollout_state==='paused'?'已暂停':jobBadge(j.status)),
+        h('td', { class: 'dim', style: { fontSize: '12px', maxWidth: '240px', overflow: 'hidden', textOverflow: 'ellipsis' } }, [j.batch ? '第 '+(j.wave+1)+' 批' : '',j.message,j.sha256 ? 'SHA256 '+j.sha256 : ''].filter(Boolean).join(' · ')),
       ))),
     ));
   }

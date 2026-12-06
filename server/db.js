@@ -1,6 +1,8 @@
 // SQLite 持久层（node:sqlite，Node >= 22.5，零第三方依赖）
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import { HttpError } from './http.js';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { hashPassword, randomId, now } from '../shared/util.js';
 
@@ -69,6 +71,28 @@ CREATE TABLE IF NOT EXISTS rigs (
 );
 CREATE INDEX IF NOT EXISTS idx_rigs_group ON rigs(group_name);
 
+CREATE TABLE IF NOT EXISTS batch_requests (
+  id TEXT PRIMARY KEY, operation TEXT NOT NULL, input TEXT NOT NULL, result TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS job_artifacts (job_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS rollout_members (
+  batch TEXT, wave INTEGER, rig_id TEXT, job_id TEXT PRIMARY KEY, command_id TEXT, expected_running INTEGER,
+  observe_ms INTEGER, released_at INTEGER, healthy_since INTEGER, state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rollout_active ON rollout_members(state,batch);
+CREATE TABLE IF NOT EXISTS rig_samples (
+  rig_id TEXT, ts INTEGER, hashrate REAL, power REAL, temp REAL, fan REAL, PRIMARY KEY(rig_id,ts)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sheet_history (
+  revision TEXT PRIMARY KEY, sheet_id TEXT, snapshot TEXT NOT NULL, created_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_sheet_history ON sheet_history(sheet_id,created_at);
+CREATE TABLE IF NOT EXISTS sheet_deliveries (
+  rig_id TEXT, slot TEXT, revision TEXT, sent_at INTEGER, PRIMARY KEY(rig_id,slot)
+);
+CREATE TABLE IF NOT EXISTS sheet_receipts (
+  rig_id TEXT, slot TEXT, revision TEXT, confirmed_at INTEGER, PRIMARY KEY(rig_id,slot,revision)
+);
 CREATE TABLE IF NOT EXISTS gpu_samples (
   rig_id    TEXT NOT NULL,
   ts        INTEGER NOT NULL,
@@ -231,7 +255,7 @@ export class DB {
       ['agent_ip', 'TEXT'], ['watchdog_restarts', 'INTEGER NOT NULL DEFAULT 0'],
       ['gpu_summary', 'TEXT'], ['temp_max', 'REAL'], ['fan_max', 'REAL'],
       ['wallet_hint', 'TEXT'], ['fingerprint', 'TEXT'],
-      ['miner_versions', 'TEXT'], ['update_state', 'TEXT'], ['os_image_version', 'TEXT'],
+      ['miner_versions', 'TEXT'], ['update_state', 'TEXT'], ['os_image_version', 'TEXT'], ['platform', 'TEXT'], ['system_versions','TEXT'],
       // 双挖（主/副两个矿工）
       ['secondary_flight_sheet_id', 'TEXT'], ['secondary_coin', 'TEXT'],
       ['secondary_hashrate', 'REAL'], ['secondary_miner_name', 'TEXT'],
@@ -283,15 +307,36 @@ export class DB {
   }
 
   tx(fn) {
-    this.db.exec('BEGIN IMMEDIATE');
+    const nested = this.transactionDepth || 0;
+    const savepoint = 'nested_' + nested;
+    this.db.exec(nested ? 'SAVEPOINT ' + savepoint : 'BEGIN IMMEDIATE');
+    this.transactionDepth = nested + 1;
     try {
-      const r = fn();
-      this.db.exec('COMMIT');
-      return r;
-    } catch (e) {
-      try { this.db.exec('ROLLBACK'); } catch { /* ignore */ }
-      throw e;
+      const result = fn();
+      this.db.exec(nested ? 'RELEASE ' + savepoint : 'COMMIT');
+      return result;
+    } catch (err) {
+      if (nested) {
+        this.db.exec('ROLLBACK TO ' + savepoint);
+        this.db.exec('RELEASE ' + savepoint);
+      } else this.db.exec('ROLLBACK');
+      throw err;
+    } finally { this.transactionDepth = nested; }
+  }
+
+  // Called within the same synchronous transaction as its commands.
+  batch(key, operation, input, create) {
+    if (!key) return create();
+    if (typeof key !== 'string' || key.length > 128) throw new HttpError(400,'批次标识无效');
+    const saved = this.db.prepare('SELECT * FROM batch_requests WHERE id=?').get(key);
+    const signature = JSON.stringify(input);
+    if (saved) {
+      if (operation !== saved.operation || signature !== saved.input) throw new HttpError(409,'批次标识已被其他请求使用');
+      return JSON.parse(saved.result);
     }
+    const result = create();
+    this.db.prepare('INSERT INTO batch_requests VALUES(?,?,?,?)').run(key, operation, signature, JSON.stringify(result));
+    return result;
   }
 
   // ── settings ──
@@ -358,7 +403,7 @@ export class DB {
   updateRig(id, patch) {
     const allowed = [
       'name', 'group_name', 'coin', 'flight_sheet_id', 'enabled', 'maintenance', 'note', 'token',
-      'online', 'last_seen', 'agent_version', 'os_info', 'cpu_name', 'gpu_summary', 'gpu_count',
+      'online', 'last_seen', 'agent_version', 'platform', 'system_versions', 'os_info', 'cpu_name', 'gpu_summary', 'gpu_count',
       'total_hashrate', 'power_w', 'temp_max', 'fan_max', 'miner_name', 'miner_state', 'pool_url',
       'uptime_sec', 'agent_ip', 'accepted', 'rejected', 'watchdog_restarts', 'wallet_hint', 'fingerprint',
       'miner_versions', 'update_state', 'os_image_version',
@@ -382,6 +427,7 @@ export class DB {
     this.tx(() => {
       this.db.prepare('DELETE FROM rigs WHERE id = ?').run(id);
       this.db.prepare('DELETE FROM gpu_samples WHERE rig_id = ?').run(id);
+      this.db.prepare('DELETE FROM rig_samples WHERE rig_id = ?').run(id);
       this.db.prepare('DELETE FROM rig_buckets WHERE rig_id = ?').run(id);
       this.db.prepare('DELETE FROM commands WHERE rig_id = ?').run(id);
     });
@@ -451,6 +497,13 @@ export class DB {
   }
 
   // ── 通用 CRUD（flight sheets / wallets / alert rules）─────
+  sheetRevision(sheet) {
+    if (!sheet) return null;
+    const snapshot = JSON.stringify({name:sheet.name,coin:sheet.coin,config:JSON.parse(sheet.config)});
+    const revision = createHash('sha256').update(sheet.id).update(snapshot).digest('hex');
+    this.db.prepare('INSERT OR IGNORE INTO sheet_history VALUES(?,?,?,?)').run(revision,sheet.id,snapshot,now());
+    return revision;
+  }
   listFlightSheets() {
     return this.db.prepare('SELECT * FROM flight_sheets ORDER BY is_default DESC, name COLLATE NOCASE').all();
   }
@@ -460,6 +513,7 @@ export class DB {
     if (!id) id = randomId(8);
     const exists = this.getFlightSheet(id);
     if (exists) {
+      this.sheetRevision(exists);
       this.db.prepare('UPDATE flight_sheets SET name = ?, coin = ?, config = ?, is_default = ?, updated_at = ? WHERE id = ?')
         .run(name, coin, JSON.stringify(config), isDefault ? 1 : 0, t, id);
     } else {
@@ -467,7 +521,9 @@ export class DB {
         .run(id, name, coin, JSON.stringify(config), isDefault ? 1 : 0, t, t);
     }
     if (isDefault) this.db.prepare('UPDATE flight_sheets SET is_default = 0 WHERE id <> ?').run(id);
-    return this.getFlightSheet(id);
+    const saved = this.getFlightSheet(id);
+    this.sheetRevision(saved);
+    return saved;
   }
   deleteFlightSheet(id) { this.db.prepare('DELETE FROM flight_sheets WHERE id = ?').run(id); }
 
@@ -588,7 +644,8 @@ export class DB {
     return this.db.prepare(sql).run(...vals)?.changes ?? 0;
   }
   recentUpdateJobs(limit = 100) {
-    return this.db.prepare(`SELECT j.*, r.name AS rig_name FROM update_jobs j
+    return this.db.prepare(`SELECT j.*, r.name AS rig_name, m.batch, m.wave, m.state AS rollout_state, a.sha256 FROM update_jobs j
+      LEFT JOIN rollout_members m ON m.job_id=j.id LEFT JOIN job_artifacts a ON a.job_id=j.id
       LEFT JOIN rigs r ON r.id = j.rig_id ORDER BY j.created_at DESC LIMIT ?`).all(limit);
   }
 

@@ -61,6 +61,12 @@ cat > "$ROOT/etc/hosts" <<'EOF'
 ::1 localhost ip6-localhost ip6-loopback
 EOF
 
+# The postprocessed image must also enforce SSH defaults when live-build skips hooks.
+mkdir -p "$ROOT/etc/ssh/sshd_config.d"
+printf '%s\n' 'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitRootLogin prohibit-password' > "$ROOT/etc/ssh/sshd_config.d/00-mineros.conf"
+chroot "$ROOT" passwd -l root
+if grep -q '^miner:' "$ROOT/etc/passwd"; then chroot "$ROOT" passwd -l miner; fi
+
 # 3.2 采集端代码与本地工具
 mkdir -p "$ROOT/opt/mineros/agent" "$ROOT/opt/mineros/shared" "$ROOT/opt/mineros/tools"
 rsync -a --delete \
@@ -160,7 +166,7 @@ cat > "$ROOT/etc/motd" <<'EOF'
   矿工目录   : /opt/mineros/miners/
   日志       : /var/log/mineros/agent.log
 
-  默认账号 root / mineros（首次登录请修改：passwd）
+  本地管理页面用户名 miner，独立密码保存在系统盘 console-password.txt。
 
 EOF
 ln -sfn /usr/share/zoneinfo/Asia/Shanghai "$ROOT/etc/localtime"
@@ -170,7 +176,7 @@ echo "=== 4. 校验 ==="
 for f in opt/mineros/agent/agent.js opt/mineros/shared/miners.js opt/mineros/node/bin/node \
          opt/mineros/tools/lan-console.js opt/mineros/tools/status-panel.js \
          usr/local/bin/mineros-firstboot.sh etc/systemd/system/mineros-agent.service; do
-  if [ -e "$ROOT/$f" ]; then echo "  OK $f"; else echo "  MISSING $f"; fi
+  if [ -e "$ROOT/$f" ]; then echo "  OK $f"; else echo "  MISSING $f"; exit 1; fi
 done
 [ -x "$ROOT/opt/mineros/node/bin/node" ] && "$ROOT/opt/mineros/node/bin/node" --version || true
 
@@ -185,8 +191,9 @@ xorriso -as mkisofs \
   -eltorito-alt-boot -e boot/grub/efi.img -no-emul-boot \
   -isohybrid-mbr /usr/lib/ISOLINUX/isohdpfx.bin \
   -isohybrid-gpt-basdat \
-  -o "$OUT" . 2>&1 | tail -5
+  -o "$OUT.new" . 2>&1 | tail -5
 
+mv -f "$OUT.new" "$OUT"
 if [ ! -s "$OUT" ]; then echo "[ERROR] xorriso 打包失败：$OUT 不存在"; exit 6; fi
 sha256sum "$OUT" > "$OUT.sha256"
 echo "=== 完成：$OUT ($(du -h "$OUT" | cut -f1)) ==="

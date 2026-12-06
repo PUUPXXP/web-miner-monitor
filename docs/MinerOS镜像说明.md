@@ -13,7 +13,7 @@ U 盘（GPT + 混合启动）
 ├── ISO 9660 / El Torito 分区   ← MinerOS 主体（只读 squashfs，约 2.5 GB）
 │   └── live/ filesystem.squashfs
 ├── EFI 分区（FAT32）            ← UEFI 启动
-└── MINEROS-DATA（FAT32/ext4）   ← 可选：rig.conf / 离线采集端 / 矿工
+└── MINERDATA（exFAT）          ← 必需：rig.conf / 离线采集端 / 矿工
                                    首次启动后挂载为 /data，保存配置与矿工
 ```
 
@@ -24,8 +24,8 @@ BIOS/UEFI → GRUB/ISOLINUX → live-boot 挂载 squashfs（overlay 可写）
   → mineros-firstboot.service
        ├─ 找 U 盘上的 rig.conf（SERVER_URL / RIG_NAME / RIG_PASSWD …）
        ├─ 写 /etc/mineros/agent.json
-       ├─ 有 MINEROS-DATA 分区 → 挂 /data，配置/状态/矿工放这里（重刷镜像不丢）
-       └─ 安装采集端（U 盘离线包 > 服务器下载）
+       ├─ 同一启动盘 MINERDATA 中的 ext4 文件 → /data，跨冷启动保留
+       └─ 安装采集端（U 盘离线包或镜像内置版本）
   → mineros-agent.service      ← 采集端（systemd 守护，崩溃自动重启）
   → mineros-console.service    ← 本地 Web 控制台 :4000
   → mineros-panel.service      ← tty1 状态面板（IP / GPU / 矿工 / 日志）
@@ -85,7 +85,7 @@ os/dist/mineros-1.0.0-amd64.iso.sha256
 | `package-lists/base` | 最小系统（systemd、网络、console、ssh 客户端） |
 | `package-lists/firmware` | 常见网卡/无线固件（Realtek/Intel/BCM/Atheros） |
 | `package-lists/mining` | NVIDIA 驱动、OpenCL、lm-sensors、内核与 headers |
-| `hooks/0100-mineros-base` | 时区、用户（root/mineros，默认密码 `mineros`）、目录、SSH、NetworkManager、自动登录、sysctl、`mineros-status`、fstab 可写 tmpfs |
+| `hooks/0100-mineros-base` | 时区、用户（独立管理凭据）、目录、SSH、NetworkManager、自动登录、sysctl、`mineros-status`、fstab 可写 tmpfs |
 | `hooks/0150-nodejs` | 下载 Node.js v24 官方包并校验 sha256，装到 `/opt/mineros/node` |
 | `hooks/0200-nvidia-dkms` | 对镜像内核预编译 NVIDIA DKMS 模块（失败不阻断，AMD 机器也能用） |
 | `hooks/0300-finalize` | 权限、清缓存、版本文件、motd |
@@ -134,9 +134,9 @@ RIG_PASSWD=rig_xxxxxxxx
 RIG_ID=xxxxxxxx
 ```
 
-- 放在 U 盘根目录即可；也可以放 `mineros/rig.conf`
+- 放在系统 U 盘 MINERDATA 可写分区根目录
 - 控制台「系统镜像」页可以直接为每台矿机下载（含密钥）
-- 不写 rig.conf 也能用：矿机自动注册，出现在「待分组」
+- 自动注册时仍需提供 SERVER_URL，可以省略 RIG_ID 和 RIG_PASSWD
 
 ---
 
@@ -173,7 +173,7 @@ RIG_ID=xxxxxxxx
 - 操作：重启采集端、重启矿工、重启矿机、关机
 - 采集端最近 30 行日志
 
-> 无鉴权，仅限可信内网。公网环境请勿暴露 4000 端口。
+> 用户名 miner，密码见该盘 console-password.txt；HTTP 限可信管理网或加密隧道。公网环境请勿暴露 4000 端口。
 
 ---
 
@@ -181,13 +181,13 @@ RIG_ID=xxxxxxxx
 
 | 目录 | 内容 | 持久化 |
 |---|---|---|
-| `/etc/mineros/agent.json` | 采集端配置 | 有数据分区 → `/data/etc`，否则 tmpfs（重启丢） |
+| `/etc/mineros/agent.json` | 采集端配置 | 绑定 /data/etc。数据区缺失时启动失败 |
 | `/var/lib/mineros` | 采集端状态、矿工日志 | 有数据分区 → `/data/state` |
 | `/opt/mineros/miners` | 矿工二进制 | 有数据分区 → `/data/miners` |
-| `/opt/mineros/agent` | 采集端代码 | 镜像内（自动更新会覆盖） |
+| `/opt/mineros/agent` | 采集端代码 | /data/current 指向已选版本目录 |
 
 - **采集端自动更新**：`mineros-update.timer` 每 6 小时请求 `/api/os/manifest`，版本变化时下载并重启采集端
-- **系统升级**：重新烧录新 ISO；配置/矿工在数据分区里会保留
+- **系统升级**：重新烧录新 ISO；先备份 MINERDATA 全部文件，重刷和重新分区后恢复
 - 克隆矿机：烧同一 ISO，把 `rig.conf` 里的 RIG_NAME 改掉即可（新机器自动注册）
 
 ---
@@ -196,10 +196,10 @@ RIG_ID=xxxxxxxx
 
 | 项 | 默认值 |
 |---|---|
-| root 密码 | `mineros`（**首次登录务必 `passwd` 修改**） |
-| miner 用户 | `mineros`（sudo 组） |
-| SSH | 22 端口，允许密码登录 |
-| 本地控制台 | :4000，无鉴权 |
+| root 密码 | 锁定密码登录 |
+| miner 用户 | 锁定密码登录 |
+| SSH | 22 端口，仅密钥登录 |
+| 本地控制台 | :4000，用户名 miner，独立随机密码 |
 | 采集端 | root 运行（需要 nvidia-smi 调功耗/风扇） |
 
 硬化建议：
@@ -221,7 +221,7 @@ RIG_ID=xxxxxxxx
 | GPU 无数据 | `nvidia-smi` 是否可用；`dkms status` 看模块是否编译；`lsmod | grep nvidia` |
 | 矿工不启动 | 控制台是否分配飞行表；`/opt/mineros/miners/<矿工>/<可执行文件>` 是否存在且有 `x` 权限 |
 | 矿工日志 | `journalctl -u mineros-agent -f`、`/var/lib/mineros/logs/miner/miner.log` |
-| 重启后配置丢失 | 没建数据分区（MINEROS-DATA）；运行 `provision-usb.ps1` 补上 |
+| 重启后配置丢失 | 检查同盘 MINERDATA 和持久化文件；运行 `provision-usb.ps1` 补上 |
 | 想换服务器地址 | 改 U 盘 `rig.conf` 后重启，或 `nano /etc/mineros/agent.json` 后 `systemctl restart mineros-agent` |
 
 ---

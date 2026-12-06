@@ -89,7 +89,8 @@ INC="$CUSTOM/includes.chroot"
 mkdir -p "$INC/opt/mineros/agent" "$INC/opt/mineros/shared"
 rsync -a --delete "$PROJECT_DIR/agent/" "$INC/opt/mineros/agent/"
 rsync -a --delete "$PROJECT_DIR/shared/" "$INC/opt/mineros/shared/"
-printf '%s\n' "1.1.0" > "$INC/opt/mineros/VERSION"
+sed -n "s/.*AGENT_VERSION = '\([^']*\)'.*/\1/p" "$PROJECT_DIR/shared/version.js" > "$INC/opt/mineros/VERSION"
+[ -s "$INC/opt/mineros/VERSION" ] || die "未找到采集端版本"
 
 # 去掉 Windows 专用文件/日志（真实目录里不能有 agent-state/config/log）
 find "$INC/opt/mineros" \( -name '*.log' -o -name 'agent-state.json' -o -name 'config.json' \) -delete 2>/dev/null || true

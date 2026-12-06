@@ -11,6 +11,25 @@
 > - MinerOS 镜像构建：[os/CHANGELOG.md](os/CHANGELOG.md)
 > - 服务器部署配置：[deploy/CHANGELOG.md](deploy/CHANGELOG.md)
 
+## v1.5.0 (2026-12-07)
+
+### 新增与架构升级
+- **分批灰度升级与自动熔断暂停**（`server/rollouts.js`、`server/registerUpdateRoutes.js`、`web/js/pages/updates.js`）：
+  - 支持先选择试升设备、配置每批台数与健康观察时长；仅当活跃批次矿机全部回报目标版本、保持在线且预期挖矿状态恢复正常满观察期后才放行下一批；遇超时、异常或掉线自动暂停后续批次并保留逐机原因。
+- **批量操作幂等防重与失败重试**（`server/db.js`、`server/registerRigRoutes.js`、`web/js/pages/dashboard.js`）：
+  - 新增 `batch_requests` 幂等记录，重复提交不会产生重复命令；展示成功/失败/未下发明细，支持一键仅对失败或未下发矿机发起重试。
+- **飞行表配置快照、三态确认与一键回退**（`server/db.js`、`server/collector.js`、`server/registerRigRoutes.js`、`web/js/pages/flight-sheets.js`）：
+  - 新增 `sheet_history`、`sheet_deliveries`、`sheet_receipts`，区分「已保存 → 已下发 → 设备已确认生效」，支持预览变更影响范围并一键回退至上一份已确认生效快照。
+- **历史曲线全场景重构与单机统一故障时间线**（`server/history.js`、`web/js/chart.js`、`web/js/pages/rig.js`）：
+  - 新增 `rig_samples` 整机历史表，纯 CPU 矿机无 GPU 也可展示完整算力/温度曲线，双挖按币种/算法独立绘图，并严格区分「实测 0 / 传感器缺测 / 离线断联」。
+  - 矿机详情页整合遥测中断、配置变更、命令下发与回执、升级、告警及离线至同一条故障时间轴。
+- **内置升级包 SHA-256 固化校验与 Linux 原子自更新回滚**（`server/os-image.js`、`agent/activate-linux.sh`、`agent/agent.js`）：
+  - 固化内置采集端包 `tar.gz` 的体积与 `SHA-256` 摘要，安装前强制核验；Linux / MinerOS 改由独立 `activate-linux.sh` 通过 `releases/current` 符号链接原子切换，8 秒存活校验失败自动切回旧版。
+- **MinerOS 系统盘持久化加固与服务端路由模块化**（`os/live-build/.../configure.mjs`、`server/api.js`、`server/register*Routes.js`、`tests/fleet-reliability.mjs`）：
+  - 用 Node 脚本 `configure.mjs` 安全解析 U 盘 `rig.conf`（兼容特殊字符，重刷保留设备身份与独立本地控制台密码，默认关闭高危 `allowRun`）；将 `server/api.js` 按职责拆分为 `registerRigRoutes.js`、`registerUpdateRoutes.js`、`registerAgentRoutes.js`、`rollouts.js`，并新增无外网依赖的可靠性单测套件。
+
+---
+
 ## v1.4.6 (2026-12-01)
 
 ### 优化与修复

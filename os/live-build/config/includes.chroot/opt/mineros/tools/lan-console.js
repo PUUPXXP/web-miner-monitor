@@ -156,6 +156,12 @@ const server = http.createServer(async (req, res) => {
     res.end(body);
   };
 
+  const password = read('/etc/mineros/console-password.txt').trim();
+  if (!password || req.headers.authorization !== 'Basic ' + Buffer.from('miner:' + password).toString('base64')) {
+    res.setHeader('www-authenticate', 'Basic realm="MinerOS"');
+    return send(401, { error: '请使用系统盘 console-password.txt 中的独立密码，用户名 miner' });
+  }
+  if (req.method === 'POST' && !String(req.headers['content-type']).startsWith('application/json')) return send(415, { error: '需要 JSON' });
   if (req.method === 'GET' && url.pathname === '/') return send(200, HTML, 'text/html');
 
   if (req.method === 'GET' && url.pathname === '/api/status') {

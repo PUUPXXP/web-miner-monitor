@@ -19,6 +19,18 @@ import { MINERS, expandGithubMirrors, unwrapGithubUrl } from '../shared/miners.j
 const PLATFORMS = ['win32', 'linux', 'any'];
 const KINDS = ['agent', 'miner', 'system'];
 
+export function rigPlatform(rig) {
+  if (['linux', 'win32'].includes(rig?.platform)) return rig.platform;
+  const description = [rig?.os_info, rig?.os_image_version].join(' ');
+  if (/linux|mineros/i.test(description)) return 'linux';
+  if (/windows|win32/i.test(description)) return 'win32';
+  return 'any';
+}
+
+export function downloadPath(it) {
+  return `/api/updates/download/${it.kind}/${encodeURIComponent(it.id)}/${encodeURIComponent(it.version)}?platform=${it.platform}`;
+}
+
 function cmpVersion(a, b) {
   const pa = String(a || '0').split(/[.\-+]/).map((x) => Number(x) || 0);
   const pb = String(b || '0').split(/[.\-+]/).map((x) => Number(x) || 0);
@@ -107,9 +119,10 @@ export class UpdateCenter {
     const best = new Map();
     for (const it of items) {
       if (platform && it.platform !== 'any' && it.platform !== platform) continue;
-      const key = `${it.kind}|${it.id}|${it.platform}`;
+      const key = `${it.kind}|${it.id}|${platform || it.platform}`;
       const cur = best.get(key);
-      if (!cur || cmpVersion(it.version, cur.version) > 0) best.set(key, it);
+      const order = cur ? cmpVersion(it.version, cur.version) : 1;
+      if (order > 0 || (order === 0 && it.platform === platform)) best.set(key, it);
     }
     return [...best.values()];
   }
@@ -137,13 +150,22 @@ export class UpdateCenter {
       minAgent: it.minAgent,
       entry: it.entry,
       current,
-      download: `/api/updates/download/${it.kind}/${encodeURIComponent(it.id)}/${encodeURIComponent(it.version)}`,
+      download: downloadPath(it),
     };
   }
 
   find(kind, id, version, platform = null) {
-    return this.scan().find((it) => it.kind === kind && it.id === id && it.version === version
-      && (!platform || it.platform === platform || it.platform === 'any'));
+    const items = this.scan().filter((it) => it.kind === kind && it.id === id && it.version === version);
+    if (platform) return items.find((it) => it.platform === platform) || items.find((it) => it.platform === 'any');
+    return items.length === 1 ? items[0] : items.find((it) => it.platform === 'any');
+  }
+
+  selectRelease({ kind, id, version, platform, artifactPlatform }) {
+    const candidates = this.scan().filter((it) => it.kind === kind && (!id || it.id === id)
+      && (!artifactPlatform || it.platform === artifactPlatform)
+      && (!version || it.version === version) && (it.platform === platform || it.platform === 'any'));
+    return candidates.sort((a, b) => cmpVersion(b.version, a.version)
+      || Number(b.platform === platform) - Number(a.platform === platform))[0];
   }
 
   /** 计算（并写回）sha256 */
@@ -169,7 +191,9 @@ export class UpdateCenter {
     if (!/^[a-zA-Z0-9._-]{1,60}$/.test(id)) throw new Error('非法 id');
     if (!/^[a-zA-Z0-9._+-]{1,40}$/.test(version)) throw new Error('非法版本号');
     if (!PLATFORMS.includes(platform)) throw new Error('非法平台');
-    const dir = path.join(this.root, kind, id, version);
+    if (id.startsWith('.') || version.startsWith('.')) throw new Error('非法包路径');
+    const existing = this.scan().find((it) => it.kind === kind && it.id === id && it.version === version && it.platform === platform);
+    const dir = existing?.dir || path.join(this.root, kind, id, version + '@' + platform);
     fs.mkdirSync(dir, { recursive: true });
     const archiveName = path.basename(originalName || file).replace(/[^\w.-]/g, '_');
     const target = path.join(dir, archiveName);
@@ -427,6 +451,7 @@ export class UpdateCenter {
         id: r.id,
         name: r.name,
         online: !!r.online,
+        platform: rigPlatform(r),
         os: r.os_image_version || r.os_info || null,
         agent: r.agent_version || null,
         miners: parseJson(r.miner_versions, {}),

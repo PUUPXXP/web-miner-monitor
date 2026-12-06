@@ -284,7 +284,7 @@ export function RigPage(root, { params }) {
       h('div', { class: 'flex', style: { gap: '14px', flexWrap: 'wrap', marginTop: '8px', fontSize: '12.5px' } },
         h('span', { class: tempClass(g.temp) }, `🌡 ${g.temp != null ? Math.round(g.temp) + '°C' : '—'}`),
         h('span', {}, `⚡ ${g.power != null ? Math.round(g.power) + 'W' : '—'}`),
-        h('span', {}, `🌀 ${g.fan != null ? Math.round(g.fan) + '%' : '—'}`),
+        h('span', {}, `🌀 ${g.fanRpm != null ? g.fanRpm + ' RPM' : g.fan != null ? Math.round(g.fan) + '%' : '—'}`),
         h('span', {}, `📈 ${g.util != null ? Math.round(g.util) + '%' : '—'}`),
       ),
       g.memTotal ? h('div', { class: 'mt-8' },
@@ -331,8 +331,15 @@ export function RigPage(root, { params }) {
             { key: 'power', label: '功耗', color: '#ffb020', unit: ' W', yAxis: 1 },
           ],
           yAxes: 2,
-          points: total,
+          points: total, maxGapMs: data.stepMs,
         }));
+        const markers = [...(data.timeline || [])];
+        const gapMs = data.stepMs;
+        for (let i = 1; i < total.length; i++) {
+          if (total[i].ts - total[i-1].ts > gapMs) markers.push({ts: total[i-1].ts + gapMs, message: '采样中断，至 ' + fmtTime(total[i].ts, false)});
+        }
+        if (markers.length) container.appendChild(h('div', {class:'card'}, h('div',{class:'card-title'},'同期操作与异常（最近 500 条）'),
+          ...markers.sort((a,b) => b.ts-a.ts).map(m => h('div',{}, fmtTime(m.ts,false) + '　' + m.message))));
         for (const gpu of data.gpus || []) {
           const card = h('div', { class: 'card' });
           card.appendChild(h('div', { class: 'card-title' }, `GPU ${gpu.index} · ${gpu.name}`));
@@ -410,6 +417,14 @@ export function RigPage(root, { params }) {
         }
       } catch { /* ignore */ }
     }, 0);
+    for (const r of detail.revisions || []) form.appendChild(h('div',{class:'kv'},
+      h('span',{},(r.slot === 'primary' ? '主' : '副') + ' · ' + r.name + ' · ' + r.revision.slice(0,10) + ' · 已确认 ' + fmtTime(r.confirmed_at,false)),
+      detail.desired?.[r.slot] === r.revision && detail.deliveries.some(d=>d.slot===r.slot && d.revision===r.revision && d.sent_at<=r.confirmed_at) ? h('span',{},'当前配置') : h('button',{class:'btn btn-sm',onclick:async()=>{
+        if (!await confirmDialog({title:'回退飞行表',message:'仅对此矿机恢复所选快照？',okText:'回退'})) return;
+        try { await api.post('/api/rigs/'+rig.id+'/rollback-sheet',{revision:r.revision,slot:r.slot}); await load(); } catch(e){toast(e.message,'err');}
+      }},'恢复快照')));
+    for (const [slot,rev] of Object.entries(detail.desired || {})) if (rev && !detail.revisions.some(r=>r.slot===slot && r.revision===rev && detail.deliveries.some(d=>d.slot===slot && d.revision===rev && d.sent_at<=r.confirmed_at)))
+      form.appendChild(h('p',{},(slot==='primary'?'主':'副')+'飞行表 '+rev.slice(0,10)+(detail.deliveries.some(d=>d.slot===slot && d.revision===rev)?' · 已下发，等待确认':' · 已保存，等待下发')));
     wrap.appendChild(form);
 
     const side = h('div', { class: 'flex-col', style: { gap: '16px' } });

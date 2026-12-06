@@ -48,7 +48,7 @@ export class WsConnection extends EventEmitter {
     socket.on('data', (chunk) => this._onData(chunk));
     socket.on('error', (err) => this._destroy(err));
     socket.on('close', () => this._finish());
-    socket.on('end', () => this._finish());
+    socket.on('end', () => this._destroy());
   }
 
   send(obj) {
@@ -91,7 +91,7 @@ export class WsConnection extends EventEmitter {
   }
 
   _onData(chunk) {
-    if (this.closed) return;
+    if (!this.open) return;
     this._buf = this._buf.length ? Buffer.concat([this._buf, chunk]) : chunk;
     try {
       while (this._buf.length >= 2) {
@@ -185,6 +185,7 @@ export function attachWs(server, opts = {}) {
   const clients = new Set();
   const heartbeatMs = opts.heartbeatMs ?? 30_000;
 
+  let stopping = false;
   const onUpgrade = async (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname !== path) {
@@ -207,6 +208,7 @@ export function attachWs(server, opts = {}) {
         return socket.destroy();
       }
     }
+    if (stopping) return socket.destroy();
     const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
     socket.write(
       'HTTP/1.1 101 Switching Protocols\r\n' +
@@ -248,6 +250,7 @@ export function attachWs(server, opts = {}) {
   return {
     clients,
     close() {
+      stopping = true;
       clearInterval(timer);
       for (const c of clients) c.close(1001, 'server shutdown');
       clients.clear();

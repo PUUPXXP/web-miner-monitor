@@ -1,4 +1,5 @@
 [Unit]
+Requires=mineros-firstboot.service
 Description=MinerOS Agent（矿机监控采集端）
 Documentation=file:///opt/mineros/README.md
 After=network-online.target mineros-firstboot.service

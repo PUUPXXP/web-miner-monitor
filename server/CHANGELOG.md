@@ -3,6 +3,14 @@
 > **模块职责**：HTTP/WebSocket 监控中心后端，负责矿机注册与鉴权、采集端一键安装脚本动态打包、遥测与历史曲线存储（`node:sqlite`）、在线升级包与矿工中转缓存、MinerOS 镜像管理及多渠道告警。
 > **协作规范**：后续修改 `server/` 下任何文件时，请在此文件顶部追加记录，并在根目录 `../CHANGELOG.md` 同步摘要。
 
+## v1.5.0 (2026-12-07)
+
+- **路由模块化拆分（`api.js`、`registerRigRoutes.js`、`registerUpdateRoutes.js`、`registerAgentRoutes.js`、`rollouts.js`）**：
+  - 将原单文件 `api.js` 拆分为矿机管理路由、在线升级/灰度路由、采集端通信路由与分批灰度推进状态机，大幅降低耦合度。
+- **数据模型与可靠性能力（`db.js`、`collector.js`、`history.js`、`os-image.js`、`updates.js`、`app.js`）**：
+  - 新增 `batch_requests`（批量幂等与重试）、`job_artifacts`（升级包摘要留存）、`rollout_members`（分批灰度与观察期熔断）、`rig_samples`（纯 CPU 整机与多币种历史采样）、`sheet_history` / `sheet_deliveries` / `sheet_receipts`（飞行表快照、投递与矿机生效回执）。
+  - `os-image.js` 新增 `builtinArtifact()`，生成确定性 `tar.gz` 并固化 `SHA-256` 摘要供采集端强校验。
+
 ## v1.4.6 (2026-12-01)
 
 - **`os-image.js`（同步线上构建无特权触发加固）**：`startBuild()` 移除 `sudo systemctl start`，改为通过 `wx` 原子写入 `/var/lib/mineros-build/requests/build` 触发 `mineros-build.path`；`buildStatus().supported` 改为检查 `requests` 目录是否存在。

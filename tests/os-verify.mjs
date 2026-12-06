@@ -177,9 +177,10 @@ check('包清单不含不存在的包名', () => {
 });
 check('首启脚本语法（括号/引号平衡）', () => {
   const sh = fs.readFileSync(path.join(LB, 'custom/overlay/includes.chroot/usr/local/bin/mineros-firstboot.sh'), 'utf8');
-  assert(sh.includes('SERVER_URL'), '缺少 SERVER_URL 解析');
+  const config = fs.readFileSync(path.join(LB, 'custom/overlay/includes.chroot/opt/mineros/tools/configure.mjs'),'utf8');
+  assert(sh.includes('configure.mjs') && config.includes('SERVER_URL'), '缺少 SERVER_URL 解析');
   assert(sh.includes('MINEROS-DATA'), '缺少数据分区处理');
-  assert(sh.includes('rig.conf'), '缺少 rig.conf 处理');
+  assert(config.includes('rig.conf'), '缺少 rig.conf 处理');
   const opens = (sh.match(/\{/g) || []).length;
   const closes = (sh.match(/\}/g) || []).length;
   assert(Math.abs(opens - closes) < 10, `花括号不平衡 ${opens}/${closes}`);

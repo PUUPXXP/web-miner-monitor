@@ -76,15 +76,14 @@ export function DashboardPage(root, props = {}) {
     const ov = s.overview || {};
     const price = s.price || {};
     const coins = ov.coins || [];
-    const xmr = f.byCoin.find((c) => c.coin === 'XMR');
-    const prl = f.byCoin.find((c) => c.coin === 'PRL');
+
     const earning = coins.reduce((sum, c) => sum + (c.earnings?.profitDay || 0), 0);
     const revenue = coins.reduce((sum, c) => sum + (c.earnings?.revenueDay || 0), 0);
     return h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(178px, 1fr))', gap: '14px', marginBottom: '18px' } },
       statCard('矿机在线', `${f.online}/${f.total}`, f.offline ? `${f.offline} 台离线` : '全部在线', f.offline ? 'down' : 'up'),
       statCard('总功耗', fmtNum(f.power, 0), 'W', f.online ? `${fmtNum(f.power / Math.max(1, f.online), 0)} W/台` : ''),
-      statCard('算力 · 门罗', fmtHash(xmr.hashrate), `XMR · ${xmr.online} 台`, price.XMR?.usd ? `${fmtMoney(price.XMR.usd)}/XMR` : ''),
-      statCard('算力 · Pearl', fmtHash(prl.hashrate), `PRL · ${prl.online} 台`, price.PRL?.usd ? `${fmtMoney(price.PRL.usd)}/PRL` : ''),
+      ...f.byCoin.map(c => statCard('算力 · '+c.coin,fmtHash(c.hashrate),c.online+' 台在线',
+        price[c.coin]?.usd ? fmtMoney(price[c.coin].usd)+'/'+c.coin : '')),
       statCard('日预估收益', fmtMoney(revenue), 'US$', `净利 ${fmtMoney(earning)}`),
       statCard('最高温度', f.tempMax ? `${Math.round(f.tempMax)}` : '—', '°C', f.tempMax >= 80 ? '注意散热' : '温度正常', f.tempMax >= 80 ? 'down' : ''),
     );
@@ -116,20 +115,14 @@ export function DashboardPage(root, props = {}) {
     chartEl.append(head, holder);
     try {
       const { series } = await api.fleetHistory(chartHours);
+      const symbols=[...new Set(series.flatMap(p=>Object.keys(p.coins || {})))];
+      const colors=['#ff7a18','#2ee6c8','#38bdf8','#ffb020'];
       chart = new LineChart(holder, {
-        height: 230,
-        series: [
-          { key: 'hashrateXMR', label: 'XMR 算力', color: '#ff7a18', unit: ' H/s' },
-          { key: 'hashratePRL', label: 'PRL 算力', color: '#2ee6c8', unit: ' H/s' },
-          { key: 'power', label: '功耗', color: '#7c5cff', unit: ' W', yAxis: 1 },
-        ],
-        yAxes: 2,
-        points: (series || []).map((p) => ({
-          ts: p.ts,
-          hashrateXMR: p.coins?.XMR ?? p.hashrate ?? 0,
-          hashratePRL: p.coins?.PRL ?? 0,
-          power: p.power ?? 0,
-        })),
+        height:230, yAxes:2,
+        series:[...symbols.map((coin,i)=>({key:'coin_'+coin,label:coin+' 算力',color:colors[i%colors.length],unit:' H/s'})),
+          {key:'power',label:'功耗',color:'#7c5cff',unit:' W',yAxis:1}],
+        points:series.map(p=>({ts:p.ts,power:p.power,
+          ...Object.fromEntries(Object.entries(p.coins || {}).map(([coin,value])=>['coin_'+coin,value]))})),
       });
     } catch {
       holder.appendChild(h('div', { class: 'dim', style: { padding: '30px 0', textAlign: 'center' } }, '历史数据暂不可用'));

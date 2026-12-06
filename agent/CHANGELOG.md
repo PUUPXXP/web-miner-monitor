@@ -3,6 +3,13 @@
 > **模块职责**：运行在 Windows / Linux（MinerOS）矿机上的采集端守护进程，负责 GPU/系统遥测上报、主/副矿工双进程生命周期管理、看门狗保活、显卡超频、在线热更新与远程 SSH 启用。
 > **协作规范**：后续修改 `agent/` 下任何文件时，请在此文件顶部追加记录，并在根目录 `../CHANGELOG.md` 同步摘要。
 
+## v1.5.0 (2026-12-07)
+
+- **`activate-linux.sh`、`agent.js`（Linux 原子热升级自动回滚 & 配置回执校验）**：
+  - 新增 `activate-linux.sh`：Linux / MinerOS 采集端自更新时以独立进程持有 `flock` 锁，基于 `releases/` 与 `current` 符号链接原子切换版本，重启 `mineros-agent.service` 后执行 8 秒存活与 PID 稳定性校验，失败立即切回上一版本。
+  - 采集端拉取内置升级包时强制校验服务端下发的 `SHA-256`；心跳同步上报当前已确认生效的主/副飞行表修订号（`revision`），支撑控制台配置生效回执与一键回退。
+- **`platform/linux.js`**：完善 Linux 进程与平台状态识别细节。
+
 ## v1.4.6 (2026-12-01)
 
 - **`agent.js`（弱网抗丢包优化）**：
