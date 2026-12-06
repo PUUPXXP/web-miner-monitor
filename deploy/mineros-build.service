@@ -1,11 +1,11 @@
 [Unit]
 Description=MinerOS ISO builder (Debian 12 chroot)
-Documentation=file:///opt/web-miner-monitor/docs/MinerOS镜像说明.md
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
+ExecStopPost=/bin/rm -f /var/lib/mineros-build/requests/build
 ExecStart=/opt/web-miner-monitor/os/build/build-iso-server.sh
 # 构建很吃 CPU/内存，让位给线上服务
 Nice=19

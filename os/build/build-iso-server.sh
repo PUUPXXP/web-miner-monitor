@@ -255,7 +255,7 @@ step "同步源码到 chroot:$CHROOT_PROJECT"
 set_status "preparing" 22 "同步源码"
 mkdir -p "$CHROOT_DIR$CHROOT_PROJECT"
 rsync -a --delete \
-  --exclude '.git' --exclude 'data' --exclude 'node_modules' \
+  --exclude '.git' --exclude 'data' --exclude 'node_modules' --exclude 'updates' \
   --exclude 'os/dist' --exclude 'os/build/.lbwork' --exclude 'os/build/.lbtmp' \
   --exclude 'os/build/cache' --exclude 'tests/.work*' \
   "$PROJECT_DIR/" "$CHROOT_DIR$CHROOT_PROJECT/" || fail "同步源码失败"
@@ -395,7 +395,6 @@ print(f"    {iso}  {st.st_size/1024/1024:.0f} MB")
 print(f"    sha256 {sha}")
 PY
 
-chown -R minermon:minermon "$DIST_DIR" 2>/dev/null || true
 echo "$SRC_FP" > "$STAMP_FILE"
 
 # ---------- 9. 清理 ----------

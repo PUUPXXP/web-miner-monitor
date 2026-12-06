@@ -16,6 +16,8 @@ export class OsImage {
     this.distMetaFile = path.join(this.distDir, 'os-image.json');
     this.buildRoot = process.env.MM_BUILD_ROOT || '/var/lib/mineros-build';
     this.buildStatusFile = path.join(this.buildRoot, 'status.json');
+    this.buildRequestDir = path.join(this.buildRoot, 'requests');
+    this.buildRequestFile = path.join(this.buildRequestDir, 'build');
     this.cache = null;
     this.cacheAt = 0;
   }
@@ -84,7 +86,7 @@ export class OsImage {
   /** 服务器自动构建的进度（读 /var/lib/mineros-build/status.json） */
   buildStatus() {
     const out = {
-      supported: fs.existsSync(this.buildRoot),
+      supported: fs.existsSync(this.buildRequestDir),
       state: 'idle',
       percent: 0,
       message: '尚未构建',
@@ -111,31 +113,21 @@ export class OsImage {
     return out;
   }
 
-  /** 触发一次构建（需要 sudoers 允许 minermon 启停该 unit） */
+  /** 请求 systemd 启动构建，无需提升网页服务权限。 */
   async startBuild() {
-    const { spawn } = await import('node:child_process');
     const st = this.buildStatus();
+    if (!st.supported) return { ok: false, message: '服务器未启用镜像构建' };
     if (['preparing', 'building', 'publishing'].includes(st.state) && !st.stale) {
       return { ok: false, message: '已有构建在进行中' };
     }
-    return new Promise((resolve) => {
-      let child;
-      try {
-        child = spawn('sudo', ['-n', 'systemctl', 'start', '--no-block', 'mineros-build.service'], {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true,
-        });
-      } catch (e) {
-        return resolve({ ok: false, message: e.message });
-      }
-      let err = '';
-      child.stderr?.on('data', (c) => { err += c; });
-      child.on('error', (e) => resolve({ ok: false, message: `无法触发构建: ${e.message}` }));
-      child.on('exit', (code) => {
-        if (code === 0) resolve({ ok: true, message: '构建已启动' });
-        else resolve({ ok: false, message: (err || `退出码 ${code}`).slice(0, 300) });
-      });
-    });
+    try {
+      await fs.promises.writeFile(this.buildRequestFile, '', { flag: 'wx', mode: 0o600 });
+      return { ok: true, message: '已提交构建请求' };
+    } catch (e) {
+      if (e.code === 'EEXIST') return { ok: false, message: '已有构建请求在处理' };
+      this.log?.warn?.(`无法提交镜像构建请求: ${e.message}`);
+      return { ok: false, message: '无法提交构建请求，请检查服务器的构建配置' };
+    }
   }
 
   /** 计算 sha256（流式，避免大文件占用内存） */

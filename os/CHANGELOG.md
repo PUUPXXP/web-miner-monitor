@@ -5,6 +5,7 @@
 
 ## v1.4.6 (2026-12-01)
 
+- **`build/build-iso-server.sh`**：`rsync` 同步源码进 chroot 时新增 `--exclude 'updates'` 避免拷贝服务端矿工缓存大包，并移除末尾对 `os/dist` 的 `minermon` 改属主操作。
 - **`build/verify-image.sh`**：剥离 `unsquashfs -l` 输出行首的 `squashfs-root` 前缀后再执行 `check_file` 整行精确匹配，彻底消除 15 个关键文件全部误报缺失的问题。
 
 ## v1.4.2 (2026-12-01)

@@ -19,6 +19,9 @@
   - 服务端 `readBody()` 新增 `gzip` 解压支持（带解压体积上限防炸弹），`collector.js` 在增量心跳省略日志/升级清单时自动保留上次缓存，离线判定超时改为读取系统设置 `offlineAfterSec`（默认 45s）。
 - **修复 MinerOS 镜像构建自检误报 15 项缺失**（`os/build/verify-image.sh`）：
   - 剥离 `unsquashfs -l` 输出行首的 `squashfs-root` 前缀后再执行关键文件存在性匹配，消除全部 15 个关键文件被误报缺失的问题。
+- **MinerOS 镜像构建无特权触发加固（同步线上服务器补丁）**（`deploy/mineros-build.path`、`deploy/mineros-build.service`、`deploy/install.sh`、`server/os-image.js`、`os/build/build-iso-server.sh`）：
+  - 移除 `sudoers` 放行与 `NoNewPrivileges=false`，改为新增 `systemd.path` 监听 `/var/lib/mineros-build/requests/build` 原子请求文件来触发构建，构建结束由 `ExecStopPost` 自动清理。
+  - 开启镜像构建时将 `/opt/web-miner-monitor` 代码属主收紧为 `root:root`（仅 `updates/` 目录归 `minermon` 可写），并在 `build-iso-server.sh` 同步源码时排除 `updates/` 缓存目录；对齐 `package.json` 版本号至 `1.4.6`。
 
 ---
 

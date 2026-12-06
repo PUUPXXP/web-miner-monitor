@@ -5,6 +5,7 @@
 
 ## v1.4.6 (2026-12-01)
 
+- **`os-image.js`（同步线上构建无特权触发加固）**：`startBuild()` 移除 `sudo systemctl start`，改为通过 `wx` 原子写入 `/var/lib/mineros-build/requests/build` 触发 `mineros-build.path`；`buildStatus().supported` 改为检查 `requests` 目录是否存在。
 - **`http.js`**：`readBody()` 新增 `Content-Encoding: gzip` 解压支持（带解压体积上限防护），兼容采集端压缩心跳。
 - **`collector.js`**：增量心跳省略 `logs`、`secondaryLogs` 或 `availableUpdates` 时自动保留上次内存缓存；离线超时读取系统设置 `offlineAfterSec`（默认 45s）。
 

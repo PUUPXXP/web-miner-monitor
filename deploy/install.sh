@@ -48,12 +48,13 @@ done
 if [ "$UNINSTALL" = "1" ]; then
   echo "==> 停止并删除服务（保留 $DATA_DIR）"
   systemctl disable --now web-miner-monitor 2>/dev/null || true
-  systemctl disable --now mineros-autobuild.timer 2>/dev/null || true
+  systemctl disable --now mineros-build.path mineros-autobuild.timer 2>/dev/null || true
   systemctl stop mineros-build 2>/dev/null || true
-  rm -f "$UNIT" /etc/systemd/system/mineros-build.service \
+  rm -f "$UNIT" /etc/systemd/system/mineros-build.path /etc/systemd/system/mineros-build.service \
         /etc/systemd/system/mineros-autobuild.service \
         /etc/systemd/system/mineros-autobuild.timer \
         /etc/sudoers.d/web-miner-monitor-build
+  rmdir /var/lib/mineros-build/requests 2>/dev/null || true
   systemctl daemon-reload
   echo "    已卸载。数据目录仍在：$DATA_DIR"
   echo "    构建缓存仍在：/var/lib/mineros-build（可手动删除）"
@@ -91,7 +92,14 @@ tar -cf - -C "$SRC_DIR" \
   --exclude='.git' --exclude='data' --exclude='node_modules' \
   --exclude='os/dist' --exclude='os/build/.lbwork' --exclude='os/build/cache' \
   . 2>/dev/null | tar -xf - -C "$APP_DIR"
-chown -R "$APP_USER:$APP_USER" "$APP_DIR"
+if [ "$WITH_BUILD" = "1" ] || [ -f /etc/systemd/system/mineros-build.path ]; then
+  chown -hR root:root "$APP_DIR"
+  chmod -R go-w "$APP_DIR"
+  install -d -o "$APP_USER" -g "$APP_USER" "$APP_DIR/updates"/{agent,miner,system}
+  chown -hR "$APP_USER:$APP_USER" "$APP_DIR/updates"
+else
+  chown -hR "$APP_USER:$APP_USER" "$APP_DIR"
+fi
 chmod +x "$APP_DIR"/os/build/*.sh 2>/dev/null || true
 
 # ---------- 4. 密码与环境文件（幂等：已有 .env 时保留自定义环境变量） ----------
@@ -145,7 +153,7 @@ RestartSec=3
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=web-miner-monitor
-NoNewPrivileges=$([ "$WITH_BUILD" = "1" ] && echo false || echo true)
+NoNewPrivileges=true
 PrivateTmp=true
 LimitNOFILE=65535
 
@@ -165,20 +173,16 @@ if [ "$WITH_BUILD" = "1" ]; then
   chmod 755 "$BUILD_ROOT"
   chmod 755 "$BUILD_ROOT/logs"
 
-  for u in mineros-build.service mineros-autobuild.service mineros-autobuild.timer; do
+  install -d -m 0730 -o root -g "$APP_USER" "$BUILD_ROOT/requests"
+
+  for u in mineros-build.path mineros-build.service mineros-autobuild.service mineros-autobuild.timer; do
     sed "s#/opt/web-miner-monitor#${APP_DIR}#g" "$APP_DIR/deploy/$u" > "/etc/systemd/system/$u"
   done
   chmod +x "$APP_DIR/os/build/build-iso-server.sh" "$APP_DIR/deploy/auto-build.sh" 2>/dev/null || true
 
-  # 允许服务用户触发构建（只放行这两个 unit）
-  SUDO_FILE="/etc/sudoers.d/web-miner-monitor-build"
-  cat > "$SUDO_FILE" <<EOF
-$APP_USER ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block mineros-build.service, /usr/bin/systemctl start mineros-build.service, /usr/bin/systemctl is-active mineros-build.service
-EOF
-  chmod 440 "$SUDO_FILE"
-  visudo -cf "$SUDO_FILE" >/dev/null 2>&1 || { echo "    sudoers 校验失败，已回滚"; rm -f "$SUDO_FILE"; }
-
+  rm -f /etc/sudoers.d/web-miner-monitor-build
   systemctl daemon-reload
+  systemctl enable --now mineros-build.path
   # 默认改为手动按需构建，禁用定时自动构建以节省服务器算力
   systemctl disable --now mineros-autobuild.timer >/dev/null 2>&1 || true
   echo "    已就绪（手动触发模式，已关闭定时自动构建以节省服务器算力）"
