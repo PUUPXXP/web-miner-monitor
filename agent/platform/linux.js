@@ -110,6 +110,23 @@ export function createPlatform() {
 }
 
 // ───────── Linux GPU 采集 ─────────
+// DRM product_name is optional. libdrm ships a PCI device/revision to model table.
+let amdModels;
+function amdModel(device) {
+  const product = readFile(path.join(device, 'product_name')).trim();
+  if (product) return product;
+  if (!amdModels) {
+    amdModels = new Map();
+    for (const line of readFile('/usr/share/libdrm/amdgpu.ids').split('\n')) {
+      const match = /^([\da-f]+),\s*([\da-f]+),\s*(.+)/i.exec(line);
+      if (match) amdModels.set(parseInt(match[1], 16) + ':' + parseInt(match[2], 16), match[3].trim());
+    }
+  }
+  const id = parseInt(readFile(path.join(device, 'device')), 16);
+  const rev = parseInt(readFile(path.join(device, 'revision')), 16);
+  return amdModels.get(id + ':' + rev);
+}
+
 /** 读 AMD amdgpu 的 hwmon 数据 */
 export function readAmdSysfs() {
   const cards = [];
@@ -119,7 +136,7 @@ export function readAmdSysfs() {
     if (!m) continue;
     const device = path.join(drmDir, entry, 'device');
     const vendor = readFile(path.join(device, 'vendor'), '').trim();
-    if (vendor !== '0x1002') continue; // AMD
+    if (vendor !== '0x1002' || fs.existsSync(path.join(device, 'physfn'))) continue; // AMD
     const index = Number(m[1]);
     const hwmons = readDir(path.join(device, 'hwmon')).filter((x) => x.startsWith('hwmon'));
     let temp = null;
@@ -142,7 +159,7 @@ export function readAmdSysfs() {
         }
       }
     }
-    const name = readFile(path.join(device, 'product_name'), '').trim();
+    const name = amdModel(device);
     const memTotalKb = Number(readFile(path.join(device, 'mem_info_vram_total'), '0').trim());
     const memUsedKb = Number(readFile(path.join(device, 'mem_info_vram_used'), '0').trim());
     const clocks = readFile(path.join(device, 'pp_dpm_sclk'), '');
@@ -150,6 +167,7 @@ export function readAmdSysfs() {
     cards.push({
       index,
       vendor: 'amd',
+      pciBus: readFile(path.join(device, 'uevent')).match(/^PCI_SLOT_NAME=(.+)$/m)?.[1],
       name: name || `AMD GPU ${index}`,
       temp,
       fan: null, fanRpm,
@@ -166,14 +184,15 @@ export function readAmdSysfs() {
 
 /** CPU 温度（k10temp / coretemp） */
 export function readCpuTemp() {
+  let highest = null;
   for (const h of readDir(SYS_ROOT() + "/class/hwmon")) {
     const name = readFile(`${SYS_ROOT()}/class/hwmon/${h}/name`, '').trim();
     if (!/k10temp|coretemp|zenpower|cpu_thermal/i.test(name)) continue;
     for (const f of readDir(`${SYS_ROOT()}/class/hwmon/${h}`)) {
       if (!/^temp\d+_input$/.test(f)) continue;
       const v = Number(readFile(`${SYS_ROOT()}/class/hwmon/${h}/${f}`, '').trim());
-      if (Number.isFinite(v) && v > 0) return Math.round(v / 1000);
+      if (Number.isFinite(v) && v > 0 && v < 150000) highest = Math.max(highest ?? 0, Math.round(v / 1000));
     }
   }
-  return null;
+  return highest;
 }

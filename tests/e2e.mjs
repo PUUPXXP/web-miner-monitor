@@ -160,11 +160,11 @@ async function main() {
   }, null, 2));
 
   assert(r.online === true, '矿机在线');
-  assert(r.gpu_count === 2, '采集到 2 张 GPU');
+  assert(r.gpu_count === 0, '模拟设备不计入独显数量');
   assert(r.total_hashrate > 1000, '总算力已上报');
   assert(r.miner_state === 'running' || r.miner_state === 'starting', '矿工处于运行状态');
   assert(r.accepted >= 0, '份额字段存在');
-  assert(r.live?.gpus?.length === 2, '实时 GPU 数据存在');
+  assert(r.live?.gpus?.length === 0, '模拟设备不生成独显卡片');
 
   // 命令：重启矿工 -> 心跳领取 -> 回执
   log('测试远程命令（重启矿工）...');

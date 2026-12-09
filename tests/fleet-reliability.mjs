@@ -123,3 +123,43 @@ test('HTTP 接口、分批升级、配置快照和 CPU 历史',async t=>{
   const data={ids:[a.id,b.id],type:'sync_config',requestId:'sync'};
   assert.deepEqual(await request('POST','/api/fleet/command',data),await request('POST','/api/fleet/command',data));
 });
+
+test('CPU 和独显分开归属算力，整机最高温包含 CPU', t => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rig-sensors-'));
+  const db = openDb(tmp);
+  const bus = new EventBus();
+  t.after(() => { bus.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+  const collector = new Collector(db, bus);
+  const rig = db.createRig({ name: 'sensors' });
+  const cpu = { minerId: 'xmrig', hashrate: 12000, gpus: [12000] };
+  const gpus = [
+    { index: 0, name: 'Microsoft Basic Display Adapter', vendor: 'amd' },
+    { index: 1, name: 'AMD Radeon 780M', vendor: 'amd' },
+    { index: 2, name: 'NVIDIA GeForce RTX 4080', temp: 58, pciBus: '00000000:01:00.0' },
+    { index: 3, name: 'AMD Radeon RX 7900 XTX', temp: 65, pciBus: '0000:02:00.0' },
+    { index: 4, name: 'NVIDIA A40-4Q' },
+  ];
+  function report(fields) {
+    collector.ingest(rig.id, { system: { cpuTemp: 71 }, miner: cpu, gpus, ...fields });
+    return collector.rigWithLive(rig.id);
+  }
+  const single = report({});
+  assert.equal(single.gpu_count, 2);
+  assert.deepEqual(single.live.gpus.map(g => g.hashrate), [null, null]);
+  assert.equal(single.total_hashrate, 12000);
+  assert.equal(single.temp_max, 71);
+  const gpu = { minerId: 'peakminer', hashrate: 110, perGpuDetail: [
+    { index: 0, pciBus: '02:00.0', hashrate: 60 },
+    { index: 1, pciBus: '01:00.0', hashrate: 50 },
+  ] };
+  for (const slots of [{ miner: cpu, secondaryMiner: gpu }, { miner: gpu, secondaryMiner: cpu }]) {
+    const dual = report(slots);
+    assert.deepEqual(dual.live.gpus.map(g => g.hashrate), [50, 60]);
+    assert.equal(dual.total_hashrate, slots.miner.hashrate);
+  }
+  assert.equal(report({ gpus: [] }).temp_max, 71);
+  assert.equal(report({ gpus: [], system: {} }).temp_max, null);
+  assert.equal(report({ gpus: [], system: {} }).gpu_summary, null);
+  const { temp } = db.db.prepare('SELECT temp FROM rig_samples WHERE rig_id=?').get(rig.id);
+  assert.equal(temp, 71);
+});

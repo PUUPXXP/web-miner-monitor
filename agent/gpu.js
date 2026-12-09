@@ -7,7 +7,7 @@ import { num, round, now } from '../shared/util.js';
 import { runCmd } from './proc.js';
 
 const NVSMI_ARGS = [
-  '--query-gpu=index,uuid,name,temperature.gpu,fan.speed,utilization.gpu,memory.used,memory.total,power.draw,power.limit,clocks.sm,clocks.mem,pstate',
+  '--query-gpu=index,uuid,name,temperature.gpu,fan.speed,utilization.gpu,memory.used,memory.total,power.draw,power.limit,clocks.sm,clocks.mem,pstate,pci.bus_id',
   '--format=csv,noheader,nounits',
 ];
 
@@ -35,6 +35,7 @@ export async function collectNvidia() {
     gpus.push({
       index: num(f[0]) ?? gpus.length,
       uuid: f[1],
+      pciBus: f[13] || null,
       name: f[2],
       temp: num(f[3]),
       fan: num(f[4]),
@@ -78,7 +79,7 @@ async function collectAmdWindows() {
 $ErrorActionPreference='SilentlyContinue'
 $out = @()
 $vc = Get-CimInstance Win32_VideoController
-$vc | Where-Object { $_.Name -notmatch 'NVIDIA' } | ForEach-Object {
+$vc | Where-Object { $_.PNPDeviceID -like 'PCI*VEN_1002&*' } | ForEach-Object {
   $out += [pscustomobject]@{
     name = $_.Name
     memTotal = [double]($_.AdapterRAM / 1MB)

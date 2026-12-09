@@ -237,8 +237,8 @@ export function RigPage(root, { params }) {
     const memPct = sys.memPercent != null
       ? Number(sys.memPercent)
       : (memTotalMb && memUsedMb != null ? Math.round((memUsedMb / memTotalMb) * 1000) / 10 : null);
-    const cpuMiner = [miner, secMiner].find((m) => m && (String(m.minerId || '').toLowerCase() === 'xmrig' || /^rx\/|randomx/i.test(String(m.algo || ''))));
-    const hashParts = cpuMiner?.hashrate ? fmtHash(cpuMiner.hashrate).split(' ') : null;
+    const cpuMiner = [miner, secMiner].find((m) => m && (m.deviceType === 'cpu' || String(m.minerId || '').toLowerCase() === 'xmrig' || /^rx\/|randomx/i.test(String(m.algo || ''))));
+    const hashParts = cpuMiner?.hashrate != null ? fmtHash(cpuMiner.hashrate).split(' ') : null;
     return h('div', { class: 'card' },
       h('div', { class: 'flex-between' },
         h('div', { style: { fontWeight: '650' } }, 'CPU 0'),
@@ -272,7 +272,7 @@ export function RigPage(root, { params }) {
   }
 
   function gpuCard(g) {
-    const hash = fmtHash(g.hashrate || 0).split(' ');
+    const hash = g.hashrate == null ? ['—', ''] : fmtHash(g.hashrate).split(' ');
     return h('div', { class: 'card' },
       h('div', { class: 'flex-between' },
         h('div', { style: { fontWeight: '650' } }, `GPU ${g.index}`),
@@ -281,7 +281,7 @@ export function RigPage(root, { params }) {
       h('div', { class: 'dim ellipsis', style: { fontSize: '12px', marginTop: '2px' }, title: g.name }, g.name),
       h('div', { class: 'flex', style: { alignItems: 'baseline', gap: '6px', margin: '10px 0 4px' } },
         h('span', { class: 'mono', style: { fontSize: '21px', fontWeight: '700' } }, hash[0]),
-        h('span', { class: 'dim', style: { fontSize: '11px' } }, hash[1] || 'H/s'),
+        h('span', { class: 'dim', style: { fontSize: '11px' } }, hash[1]),
       ),
       h('div', { class: 'flex', style: { gap: '14px', flexWrap: 'wrap', marginTop: '8px', fontSize: '12.5px' } },
         h('span', { class: tempClass(g.temp) }, `🌡 ${g.temp != null ? Math.round(g.temp) + '°C' : '—'}`),

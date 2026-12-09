@@ -1,6 +1,8 @@
 // 历史数据聚合：把 10s 级 GPU 采样压缩成按分钟对齐的曲线，供图表使用
 import { now, num } from '../shared/util.js';
 
+import { discreteVendor } from './discreteGpu.js';
+
 const BUCKET_MS = 5 * 60_000;
 
 /** 按时间范围自动选择聚合粒度（秒） */
@@ -74,6 +76,7 @@ export class History {
       .all(step, step, rigId, from, to);
     const gpus = [];
     for (const row of rows) {
+      if (!discreteVendor(row.name)) continue;
       let gpu = gpus.at(-1);
       if (gpu?.index !== row.gpu_index) {
         gpu = { index: row.gpu_index, name: row.name || `GPU ${row.gpu_index}`, points: [] };

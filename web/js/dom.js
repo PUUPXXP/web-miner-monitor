@@ -59,11 +59,13 @@ export function fmtPower(v) {
 }
 
 export function fmtTemp(v) {
+  if (v == null || v === '') return '—';
   const n = Number(v);
   return Number.isFinite(n) ? `${Math.round(n)}°C` : '—';
 }
 
 export function tempClass(v) {
+  if (v == null || v === '') return 'dim';
   const n = Number(v);
   if (!Number.isFinite(n)) return 'dim';
   if (n >= 84) return 't-crit';

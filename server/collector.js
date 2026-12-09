@@ -2,6 +2,9 @@
 import { attachWs } from '../shared/ws.js';
 import { num, round, now, clamp, isPlainObject } from '../shared/util.js';
 
+import { discreteVendor } from './discreteGpu.js';
+import { minerDeviceType } from '../shared/miners.js';
+
 const MAX_GPUS = 32;
 const SAMPLE_INTERVAL_MS = 10_000; // GPU 明细采样入库间隔
 const LIVE_TIMEOUT_MS = 45_000;    // 超过该时间未上报视为离线
@@ -239,25 +242,28 @@ export class Collector {
     const prev = this.live.get(rigId);
 
     const gpus = data.gpus;
-    // 每卡算力：矿工 API 给出按卡数据则使用，否则按总算力均分
-    if (data.miner?.gpus && data.miner.gpus.length === gpus.length) {
-      gpus.forEach((g, i) => { g.hashrate = num(data.miner.gpus[i]); });
-    } else if (data.miner?.hashrate && gpus.length) {
-      const per = round(data.miner.hashrate / gpus.length, 2);
-      gpus.forEach((g) => { g.hashrate = per; });
-    }
-    // 矿工自带的每卡温度/风扇/功耗（AMD 或无 nvidia-smi 时更准确）覆盖 nvidia-smi 的空值
-    const detail = data.miner?.perGpuDetail;
-    if (Array.isArray(detail) && detail.length) {
-      for (const d of detail) {
-        const g = gpus.find((x) => x.index === d.index) || gpus[detail.indexOf(d)];
-        if (!g) continue;
-        for (const [src, dst] of [['temp', 'temp'], ['fan', 'fan'], ['power', 'power'], ['hashrate', 'hashrate']]) {
-          if (num(d[src]) !== null) g[dst] = num(d[src]);
+    const primary = data.miner;
+    primary.deviceType = minerDeviceType({ ...primary, coin: primary.coin || rig.coin });
+    const secondary = data.secondaryMiner;
+    if (secondary) secondary.deviceType = minerDeviceType({ ...secondary, coin: secondary.coin || rig.secondary_coin });
+    const gpuMiner = [primary, secondary].find(m => m?.deviceType === 'gpu' &&
+      (m.perGpuDetail?.length || m.gpus?.length));
+    for (const [i, gpu] of gpus.entries()) {
+      // Hardware and miner lists can have different indices, especially after filtering adapters.
+      const detail = gpuMiner?.perGpuDetail;
+      const row = detail?.find(d => gpu.pciBus && d.pciBus === gpu.pciBus) ??
+        detail?.find(d => d.index === gpu.index && !(gpu.pciBus && d.pciBus)) ??
+        (detail?.length === gpus.length && detail[i].index === null && !(gpu.pciBus && detail[i].pciBus) ? detail[i] : null);
+      if (gpuMiner?.gpus?.length === gpus.length && !detail?.length) gpu.hashrate = gpuMiner.gpus[i];
+      if (row) {
+        for (const field of ['temp', 'fan', 'power', 'hashrate']) {
+          if (row[field] !== null) gpu[field] = row[field];
         }
       }
+      if (!gpuMiner && primary.deviceType === 'cpu' && secondary?.deviceType !== 'gpu') gpu.hashrate = null;
     }
-    const totalHash = data.miner?.hashrate ?? sum(gpus.map((g) => g.hashrate));
+    const totalHash = primary.hashrate ?? (primary.deviceType === 'gpu' && (!gpuMiner || gpuMiner === primary)
+      ? sum(gpus.map(g => g.hashrate)) : null);
     const gpuPower = sum(gpus.map((g) => g.power));
     const cpuPower = num(data.system?.cpuPower);
     const ipmiPower = num(data.system?.ipmiPower);
@@ -278,7 +284,7 @@ export class Collector {
         total: power, ipmi: null, gpu: gpuPower, cpu: cpuPower, base: effBase,
       };
     }
-    const tempMax = maxOrNull(gpus.map((g) => g.temp));
+    const tempMax = maxOrNull([data.system.cpuTemp, ...gpus.map(g => g.temp)]);
     const fanMax = maxOrNull(gpus.map((g) => g.fan));
 
     let accepted = rig.accepted || 0;
@@ -329,7 +335,7 @@ export class Collector {
       ...(isPlainObject(msg.agent?.systemVersions) ? {system_versions:JSON.stringify(msg.agent.systemVersions)} : {}),
       os_info: data.system?.os || rig.os_info,
       cpu_name: data.system?.cpu || rig.cpu_name,
-      gpu_summary: gpus.map((g) => g.name).filter(Boolean).join(', ').slice(0, 300) || rig.gpu_summary,
+      gpu_summary: gpus.map((g) => g.name).filter(Boolean).join(', ').slice(0, 300) || null,
       gpu_count: gpus.length,
       total_hashrate: totalHash,
       power_w: power,
@@ -497,6 +503,11 @@ export class Collector {
   }
 }
 
+function pciAddress(value) {
+  const match = /^(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$/i.exec(String(value || ''));
+  return match ? parseInt(match[1] || '0', 16) + ':' + match[2].toLowerCase() : null;
+}
+
 function sanitizeStats(msg) {
   const gpus = Array.isArray(msg.gpus) ? msg.gpus.slice(0, MAX_GPUS) : [];
   return {
@@ -536,7 +547,8 @@ function sanitizeStats(msg) {
     gpus: gpus.map((g, i) => ({
       index: Number.isInteger(g.index) ? g.index : i,
       name: String(g.name || `GPU ${i}`).slice(0, 80),
-      vendor: g.vendor === 'amd' ? 'amd' : 'nvidia',
+      pciBus: pciAddress(g.pciBus),
+      vendor: discreteVendor(String(g.name || '')),
       hashrate: num(g.hashrate),
       temp: num(g.temp),
       fan: num(g.fan), fanRpm: num(g.fanRpm),
@@ -548,7 +560,7 @@ function sanitizeStats(msg) {
       clockMem: num(g.clockMem),
       pstate: num(g.pstate),
       error: g.error ? String(g.error).slice(0, 160) : null,
-    })),
+    })).filter(g => g.vendor),
     miner: sanitizeMiner(msg.miner),
     // 副矿工（双挖）：单挖矿机上报中不存在该字段，保持 null
     secondaryMiner: msg.secondaryMiner ? sanitizeMiner(msg.secondaryMiner) : null,
@@ -588,6 +600,7 @@ function sanitizeMiner(m) {
     gpus: Array.isArray(m?.gpus) ? m.gpus.slice(0, MAX_GPUS).map((v) => num(v)) : null,
     perGpuDetail: Array.isArray(m?.perGpuDetail)
       ? m.perGpuDetail.slice(0, MAX_GPUS).map((d) => ({
+        pciBus: pciAddress(d.pciBus),
         index: Number.isInteger(d.index) ? d.index : null,
         hashrate: num(d.hashrate),
         temp: num(d.temp),

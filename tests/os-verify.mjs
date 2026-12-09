@@ -47,7 +47,8 @@ write(path.join(amd, 'hwmon', 'hwmon0', 'fan1_input'), '1800\n');
 write(path.join(amd, 'hwmon', 'hwmon0', 'power1_average'), '280000000\n');
 // CPU 温度
 write(path.join(S, 'class', 'hwmon', 'hwmon3', 'name'), 'k10temp\n');
-write(path.join(S, 'class', 'hwmon', 'hwmon3', 'temp1_input'), '58000\n');
+write(path.join(S, 'class', 'hwmon', 'hwmon3', 'temp2_input'), '58000\n');
+write(path.join(S, 'class', 'hwmon', 'hwmon3', 'temp1_input'), '45000\n');
 
 const oldRoots = { proc: process.env.MM_PROC_ROOT, sys: process.env.MM_SYS_ROOT };
 process.env.MM_PROC_ROOT = P;
