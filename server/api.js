@@ -1,6 +1,7 @@
 import { pickGranularity } from './history.js';
 import { registerAgentRoutes } from './registerAgentRoutes.js';
 import { registerUpdateRoutes } from './registerUpdateRoutes.js';
+import { registerSshRoutes } from './ssh.js';
 import { registerRigRoutes } from './registerRigRoutes.js';
 // REST API 路由
 import fs from 'node:fs';
@@ -146,6 +147,7 @@ export function createApi(ctx) {
   };
 
 
+  registerSshRoutes(router, db);
   registerRigRoutes(router, { db, bus, collector, S, coins, safeJson, contentDisposition, safeFilename, publicBase });
 
   // ───────── 飞行表 / 钱包 ─────────

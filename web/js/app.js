@@ -9,6 +9,7 @@ import { RigPage } from './pages/rig.js';
 import { FlightSheetsPage } from './pages/flight-sheets.js';
 import { AlertsPage } from './pages/alerts.js';
 import { EventsPage } from './pages/events.js';
+import { SshPage } from './ssh.js';
 import { SettingsPage } from './pages/settings.js';
 import { OsPage } from './pages/os.js';
 import { UpdatesPage } from './pages/updates.js';
@@ -27,6 +28,7 @@ const NAV = [
     { path: '/updates', label: '在线升级', icon: '⬆' },
     { path: '/os', label: '系统镜像', icon: '💿' },
     { path: '/settings', label: '设置', icon: '⚙' },
+    { path: '/ssh', label: 'SSH', icon: '⌘' },
   ] },
 ];
 
@@ -184,6 +186,7 @@ const ROUTES = [
   { pattern: /^\/alerts$/, title: '告警', page: AlertsPage },
   { pattern: /^\/events$/, title: '事件日志', page: EventsPage },
   { pattern: /^\/settings$/, title: '设置', page: SettingsPage },
+  { pattern: /^\/ssh$/, title: 'SSH', page: SshPage },
 ];
 
 async function route() {

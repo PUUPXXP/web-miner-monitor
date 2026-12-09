@@ -2,6 +2,7 @@
 import {
   h, clear, fmtHash, fmtPower, fmtTemp, tempClass, fmtAgo, fmtNum, fmtMoney, statusBadge, coinTag, debounce,
 } from '../dom.js';
+import { sshDialog } from '../ssh.js';
 import { api } from '../api.js';
 import { store } from '../store.js';
 import { realtime, toast } from '../realtime.js';
@@ -49,6 +50,7 @@ export function DashboardPage(root, props = {}) {
       clear(listEl);
       listEl.appendChild(pageHeader('矿机', `共 ${s.rigs.length} 台`, [
         h('button', { class: 'btn btn-primary', onclick: createRigDialog }, '＋ 添加矿机'),
+        h('button', { class: 'btn', disabled: !s.rigs.length, onclick: () => sshDialog(s.rigs) }, '批量 SSH'),
         h('button', { class: 'btn', onclick: () => fleetCommand('sync_config') }, '⟳ 全部同步配置'),
       ]));
       listEl.appendChild(filterBar());

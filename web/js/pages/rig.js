@@ -3,6 +3,7 @@ import {
   h, clear, fmtHash, fmtPower, fmtTemp, tempClass, fmtAgo, fmtNum, fmtDuration, fmtTime,
   statusBadge, coinTag,
 } from '../dom.js';
+import { sshDialog } from '../ssh.js';
 import { api } from '../api.js';
 import { store } from '../store.js';
 import { realtime, toast } from '../realtime.js';
@@ -49,6 +50,7 @@ export function RigPage(root, { params }) {
   function header(rig) {
     const back = h('a', { href: '#/rigs', class: 'btn btn-sm', style: { alignSelf: 'flex-start' } }, '← 返回');
     const actions = h('div', { class: 'btn-row' },
+      h('button', { class: 'btn btn-sm', onclick: () => sshDialog([rig]) }, 'SSH'),
       h('button', { class: 'btn btn-sm', onclick: () => cmd('start') }, '▶ 启动'),
       h('button', { class: 'btn btn-sm', onclick: () => cmd('stop') }, '■ 停止'),
       h('button', { class: 'btn btn-sm', onclick: () => cmd('restart') }, '↻ 重启矿工'),

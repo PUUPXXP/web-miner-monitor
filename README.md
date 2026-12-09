@@ -342,3 +342,38 @@ node scripts/demo-rigs.js
 ## 许可
 
 MIT
+
+### 从中控端执行 SSH 命令
+
+在左侧菜单「设置」下方点击「SSH」，或在「矿机」列表点击「批量 SSH」，勾选一台、多台或全选，输入命令并执行。矿机详情页的「SSH」直接选中当前矿机。每条命令独立运行，页面逐台显示标准输出、标准错误和退出码。需要持续输入或 TTY 的程序请使用交互式 SSH 客户端。
+
+**连接配置**　中控服务账号需要能运行 OpenSSH 的 `ssh`，并通过内网、VPN 或跳板机访问矿机的 SSH 服务。在该账号的 SSH config 中，将每台已登记矿机的 ID 映射到目标。可通过 `GET /api/rigs` 取得 ID，也可以用环境变量 `MM_SSH_CONFIG` 指定配置文件的绝对路径。例如，ID 为 `abc123` 的矿机对应以下配置。
+
+```sshconfig
+Host miner-abc123
+    HostName 192.168.10.21
+    Port 22
+    User miner
+    IdentityFile ~/.ssh/miner_fleet
+    IdentitiesOnly yes
+```
+
+将对应公钥加入矿机登录账号的 authorized_keys，核验矿机主机密钥指纹并写入中控服务账号的 known_hosts。可先以该服务账号运行 `ssh -o BatchMode=yes -o StrictHostKeyChecking=yes miner-abc123 hostname` 验证连接。使用自定义 config 时加上 `-F 配置文件路径`。服务端按矿机 ID 连接，地址与采集端心跳独立。
+
+**外部项目调用**　向 `POST /api/auth/login` 提交 JSON 字段 `username` 和 `password`，保存响应设置的管理员会话 Cookie。后续请求携带该 Cookie。生产环境通过 HTTPS 调用。下面的示例假设 `$BASE` 是中控地址，`cookies.txt` 是登录时由 curl 的 `-c cookies.txt` 保存的会话文件。
+
+```sh
+curl -b cookies.txt "$BASE/api/rigs"
+curl -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"command":"hostname"}' "$BASE/api/rigs/abc123/ssh"
+curl -b cookies.txt -H 'Content-Type: application/json' \
+  -d '{"ids":["abc123","def456"],"command":"hostname"}' "$BASE/api/fleet/ssh"
+```
+
+两个接口都返回 `results` 数组，按请求顺序列出结果，重复 ID 只执行一次。例如：
+
+```json
+{"results":[{"id":"abc123","status":"ok","exitCode":0,"stdout":"rig-01\n","stderr":""}]}
+```
+
+每次批量请求可提交 1 至 8 个 ID。页面自动分批，其他项目可按同样大小分批提交。中控进程最多同时建立 8 个连接，连接超时 6 秒，单条命令最多等待 20 秒，标准输出和标准错误分别限 32 KiB。状态包括 `ok`、`failed`、`timeout`、`output_limit`、`client_missing` 和 `missing`。退出码来自 SSH 客户端，无法取得时为 null。单机 ID 不存在返回 HTTP 404，批量结果中的 missing 只影响该项。请求格式错误返回 400，会话失效返回 401，非管理员返回 403，并发已满返回 429。命令结果以各项 status 为准。超时或请求中断时，远端命令可能已经执行，有副作用的命令请先核实结果再重试。
