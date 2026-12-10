@@ -15,6 +15,7 @@ import { Collector } from '../server/collector.js';
 import { History } from '../server/history.js';
 import { createApi } from '../server/api.js';
 import { DiagnosticsService, sanitizeText, sanitizeEvidence, sanitizePoolUrl } from '../server/diagnostics.js';
+import { parseBmcSensors, parseBmcEvents } from '../agent/bmc.js';
 import { parseExtendedSensors, mergeGpuHotspots } from '../agent/gpu.js';
 import { readAmdSysfs, readVrmTemp } from '../agent/platform/linux.js';
 import { parsePoolEndpoint, parsePingOutput, probeTcp } from '../agent/netprobe.js';
@@ -601,4 +602,56 @@ test('netprobe: parsePoolEndpoint, parsePingOutput (CN/EN/Linux), probeTcp & fle
   } finally {
     fs.rmSync(dbTmp, { recursive: true, force: true });
   }
+});
+
+test('BMC reads and SEL events reach the rig and AI evidence, with legacy power fallback', t => {
+  const tmp = makeTmpDir();
+  const db = openDb(tmp);
+  const bus = new EventBus();
+  t.after(() => { bus.close(); db.close(); fs.rmSync(tmp, { recursive: true, force: true }); });
+  const collector = new Collector(db, bus);
+  const diagnostics = new DiagnosticsService({ db, bus, collector });
+  const rig = db.createRig({ name: 'BMC test' });
+  db.updateRig(rig.id, { base_power_w: 40 });
+  const sensors = parseBmcSensors([
+    'System Power | 280.000 | Watts | ok | na | na | na | na | na | na',
+    'FAN1 | 0.000 | RPM | cr | na | 400 | 600 | na | na | na',
+    'PS1 Status | 0x01 | discrete | ns | na | na | na | na | na | na',
+  ].join('\n'));
+  const events = parseBmcEvents([
+    '  63 | 12/09/2026 | 12:00:00 | Power Supply #0x42 | Failure detected | Asserted',
+    '  64 | Pre-Init Time-stamp | OEM record | 000001',
+  ].join('\n'));
+  const t0 = Date.now();
+  const hardware = {
+    system: { cpuPower: 90 },
+    gpus: [{ name: 'NVIDIA GeForce RTX 4090', power: 150 }],
+  };
+  function report(payload) {
+    collector.ingest(rig.id, { ...hardware, ...payload });
+    return collector.rigWithLive(rig.id);
+  }
+  const measured = report({
+    system: { ...hardware.system, ipmiPower: 310 },
+    bmc: { status: 'ok', sampledAt: t0, sensors, events },
+  });
+  assert.equal(measured.power_w, 310);
+  assert.equal(measured.live.powerBreakdown.source, 'ipmi');
+  assert.equal(measured.live.powerBreakdown.base, 0);
+  assert.equal(measured.live.bmc.sensors.length, 3);
+  assert.equal(measured.live.bmc.sensors[1].value, 0);
+  assert.equal(measured.live.bmc.sensors[1].lowerCritical, 400);
+  assert.equal(measured.live.bmc.sensors[2].raw, '0x01');
+  const fallback = report({ bmc: { status: 'ok', sampledAt: t0 + 60_000, sensors, events } });
+  assert.equal(fallback.power_w, 280);
+  assert.equal(fallback.live.powerBreakdown.base, 40);
+  assert.equal(report({ gpus: [] }).power_w, 130);
+  assert.equal(report({ system: {} }).power_w, 190);
+  assert.equal(report({ system: {}, gpus: [] }).power_w, null);
+  const rows = db.listEvents({ category: 'bmc', rigId: rig.id });
+  assert.equal(rows.length, 2);
+  const snapshot = diagnostics.buildSnapshot(db.rigById(rig.id), 'host');
+  assert.equal(snapshot.bmc.sensors[0].name, 'FAN1');
+  assert.ok(snapshot.bmc.events.some(e => e.id === '63' && e.message.includes('Failure detected')));
+  assert.ok(snapshot.bmc.events.some(e => e.date === 'Pre-Init Time-stamp'));
 });

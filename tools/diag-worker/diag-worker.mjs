@@ -66,6 +66,7 @@ export function buildPrompt(task) {
       ? '1. 本次任务是全网矿机网络与矿池链路巡检，affected_slot 应填 "network"。请逐台核对每台矿机的在线状态、1 小时掉线次数 (disconnects1h)、矿池 TCP 建连丢包率 (tcpLossPct) 与延迟 (tcpAvgMs/tcpMaxMs)、Ping 丢包率 (pingLossPct)、增量拒绝率，以及同一匿名出口分组 (exitGroup) 下是否出现共性丢包/掉线（若共性异常指向出口路由器/宽带链路，若单台/单矿池异常指向本机网卡或该矿池节点）。'
       : '1. 明确区分主矿工 (primary，常见为 CPU 门罗币 XMRig) 与副矿工 (secondary，常见为 GPU 挖矿 PeakMiner/Rigel/LolMiner) 以及整机/宿主机 (host)。例如主矿工算力稳定而副矿工算力为 0 或状态异常时，affected_slot 应为 "secondary"。',
     '2. 每条判断必须在 evidence 中引用快照里的具体数字、状态或日志原话（例如具体算力、温度、热点/VRM温度、丢包率、延迟、份额变化、watchdog.restarts、错误日志）。',
+    '如快照包含 bmc.events 或 bmc.sensors，请核对日志的 BMC 原始时间、采集时间和本次故障时间。历史 SEL 条目只能作为背景，事件上报时间不等于硬件故障发生时间。',
     '3. 严禁编造快照里不存在的读数或日志。如果证据不足（例如日志为空、旧版采集端未上报 networkHealth、缺少单卡温度/功耗、矿池无报错细节），必须在 missing_data 中逐项写出缺少哪项读数，并将 confidence 设为 "low" 或 "medium"。',
     '4. 只允许输出一个合法 JSON 对象（不要使用 markdown 代码块，不要输出额外解释），必须包含且仅包含以下字段：',
     '   - "affected_slot": "primary" | "secondary" | "both" | "host" | "network" | "unknown"',

@@ -120,9 +120,10 @@ export function RigPage(root, { params }) {
     let label = '功耗';
     let tip = '';
     if (pb?.source === 'ipmi') {
-      label = '功耗 · IPMI';
-      tip = `服务器 IPMI 整机真测 ${pb.ipmi}W`;
+      label = '功耗 · BMC';
+      tip = `BMC 实测整机功耗 ${pb.ipmi}W`;
     } else if (pb) {
+      if (pb.total != null) label = '功耗 · 估算';
       const parts = [];
       if (pb.gpu != null) parts.push(`GPU ${Math.round(pb.gpu)}W`);
       if (pb.cpu != null) parts.push(`CPU ${Math.round(pb.cpu)}W`);
@@ -219,6 +220,7 @@ export function RigPage(root, { params }) {
     ));
 
     wrap.append(left, right);
+    if (live.bmc) wrap.appendChild(bmcCard(live.bmc));
     // 日志：主/副矿工各一块，便于双挖排障（配置了副飞行表时始终展示副矿工日志窗口）
     if (live.logs?.length) {
       wrap.appendChild(logCard('主矿工日志（最近 40 行）', live.logs));
@@ -230,6 +232,27 @@ export function RigPage(root, { params }) {
       ));
     }
     return wrap;
+  }
+
+  function bmcCard(bmc) {
+    const status = { ok: '采集正常', partial: '部分数据不可用', unavailable: 'BMC 数据不可用' };
+    const sensors = bmc.sensors || [];
+    const rows = sensors.map(s => h('tr', {},
+      h('td', {}, s.name),
+      h('td', { class: 'mono' }, s.value == null ? (s.raw || '—') : `${s.value} ${s.unit}`),
+      h('td', {}, s.status || '—'),
+      h('td', { class: 'mono' }, [s.lowerNonCritical, s.lowerCritical, s.lowerNonRecoverable].map(v => v ?? '—').join(' / ')),
+      h('td', { class: 'mono' }, [s.upperNonCritical, s.upperCritical, s.upperNonRecoverable].map(v => v ?? '—').join(' / ')),
+    ));
+    return h('section', { class: 'card', style: { gridColumn: '1 / -1' } },
+      h('div', { class: 'card-title' }, 'BMC 传感器'),
+      h('p', { class: 'dim' }, `${status[bmc.status]} · ${bmc.sampledAt ? fmtTime(bmc.sampledAt) : '—'}`),
+      rows.length ? h('div', { style: { overflow: 'auto', maxHeight: '420px' } },
+        h('table', { class: 'table' },
+          h('thead', {}, h('tr', {}, ...['传感器', '读数', '状态', '下限（警告 / 严重 / 不可恢复）', '上限（警告 / 严重 / 不可恢复）'].map(label => h('th', {}, label)))),
+          h('tbody', {}, ...rows),
+        )) : null,
+    );
   }
 
   function logCard(title, lines) {

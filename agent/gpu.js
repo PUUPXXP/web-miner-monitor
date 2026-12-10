@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { num, round, now } from '../shared/util.js';
 import { runCmd } from './proc.js';
+import { ipmiExecutables } from './bmc.js';
 
 const NVSMI_ARGS = [
   '--query-gpu=index,uuid,name,temperature.gpu,fan.speed,utilization.gpu,memory.used,memory.total,power.draw,power.limit,clocks.sm,clocks.mem,pstate,pci.bus_id',
@@ -508,55 +509,18 @@ export async function readIpmiPower({ isServer = false, workDir = '' } = {}) {
   if (!isServer) return null;
   if (now() - ipmiPowerCache.at < 15_000) return ipmiPowerCache.value;
   let watts = null;
-
-  const parseIpmiOutput = (text) => {
-    const s = String(text || '');
-    const m1 = s.match(/Instantaneous power reading:\s*([\d.]+)\s*Watts/i);
-    if (m1) return num(m1[1]);
-    for (const line of s.split(/\r?\n/)) {
-      if (!/pwr|power|watt/i.test(line)) continue;
-      if (/peak|min|max|avg|cap|limit|threshold/i.test(line)) continue;
-      const m = line.match(/\|\s*([\d.]+)\s*Watts/i);
-      if (m) {
-        const v = num(m[1]);
-        if (v !== null && v >= 20 && v <= 5000) return v;
-      }
+  for (const bin of ipmiExecutables(workDir)) {
+    const result = await runFile(bin, ['dcmi', 'power', 'reading'], { timeout: 5000 });
+    if (!result.ok || /Power reading state is:\s*(?:not activated|deactivated)/i.test(result.stdout)) continue;
+    const instant = result.stdout.match(/Instantaneous power reading:\s*([\d.]+)\s*Watts/i);
+    const value = num(instant?.[1]);
+    if (value !== null && value > 0 && value <= 10000) {
+      watts = value;
+      break;
     }
-    return null;
-  };
+  }
 
-  try {
-    if (process.platform === 'linux') {
-      const r1 = await runFile('ipmitool', ['dcmi', 'power', 'reading'], { timeout: 5000 });
-      if (r1.ok) watts = parseIpmiOutput(r1.stdout);
-      if (watts === null) {
-        const r2 = await runFile('ipmitool', ['sdr', 'type', 'Current'], { timeout: 5000 });
-        if (r2.ok) watts = parseIpmiOutput(r2.stdout);
-      }
-    } else if (process.platform === 'win32') {
-      const candidates = [
-        workDir ? path.join(workDir, 'tools', 'ipmitool', 'ipmitool.exe') : '',
-        'C:\\Program Files\\ipmitool\\ipmitool.exe',
-        'ipmitool.exe',
-      ].filter(Boolean);
-      for (const bin of candidates) {
-        if (bin.includes('\\') && !fs.existsSync(bin)) continue;
-        const r1 = await runFile(bin, ['dcmi', 'power', 'reading'], { timeout: 5000 });
-        if (r1.ok) { watts = parseIpmiOutput(r1.stdout); if (watts !== null) break; }
-      }
-      if (watts === null) {
-        // 兜底：部分 Windows Server BMC 驱动会暴露 Win32_PowerMeter（单位 mW）
-        const pm = await runPowerShell(
-          "(Get-CimInstance -Namespace root\\cimv2\\power -ClassName Win32_PowerMeter -ErrorAction SilentlyContinue | Measure-Object -Property CurrentReading -Sum).Sum",
-          { timeout: 6000 },
-        );
-        const mw = pm.ok ? num(String(pm.stdout || '').trim().split(/\r?\n/).pop()) : null;
-        if (mw !== null && mw >= 20_000 && mw <= 5_000_000) watts = round(mw / 1000, 1);
-      }
-    }
-  } catch { /* ignore */ }
-
-  const clean = watts !== null && watts >= 20 && watts <= 5000 ? round(watts, 1) : null;
+  const clean = round(watts, 1);
   ipmiPowerCache = { at: now(), value: clean };
   return clean;
 }

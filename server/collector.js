@@ -250,6 +250,8 @@ export class Collector {
       }
     }
     const prev = this.live.get(rigId);
+    const bmc = sanitizeBmc(msg.bmc);
+    if (bmc?.events.length && bmc.sampledAt !== prev?.bmc?.sampledAt) this.db.addBmcEvents(rig, bmc.events);
 
     const gpus = data.gpus;
     const primary = data.miner;
@@ -323,6 +325,7 @@ export class Collector {
       totalHashrate: totalHash,
       power,
       powerBreakdown,
+      bmc: bmc ? { status: bmc.status, sensors: bmc.sensors, sampledAt: bmc.sampledAt } : prev?.bmc ?? null,
       tempMax,
       fanMax,
       accepted,
@@ -461,6 +464,7 @@ export class Collector {
         watchdog: live.watchdog,
         logs: live.logs,
         powerBreakdown: live.powerBreakdown || null,
+        bmc: live.bmc || null,
         hashrateHistory: live.hashrateHistory,
         ts: live.ts,
         uptimeSec: live.system?.uptimeSec ?? null,
@@ -530,6 +534,22 @@ export class Collector {
 function pciAddress(value) {
   const match = /^(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$/i.exec(String(value || ''));
   return match ? parseInt(match[1] || '0', 16) + ':' + match[2].toLowerCase() : null;
+}
+
+function sanitizeBmc(bmc) {
+  if (!['ok', 'partial', 'unavailable'].includes(bmc?.status)) return null;
+  const text = (value, limit = 160) => String(value ?? '').slice(0, limit);
+  const sensors = Array.isArray(bmc.sensors) ? bmc.sensors.slice(0, 512).filter(isPlainObject).map(s => ({
+    name: text(s.name), value: num(s.value), unit: text(s.unit, 32), status: text(s.status, 40), raw: text(s.raw),
+    lowerNonRecoverable: num(s.lowerNonRecoverable), lowerCritical: num(s.lowerCritical),
+    lowerNonCritical: num(s.lowerNonCritical), upperNonCritical: num(s.upperNonCritical),
+    upperCritical: num(s.upperCritical), upperNonRecoverable: num(s.upperNonRecoverable),
+  })).filter(s => s.name) : [];
+  const events = Array.isArray(bmc.events) ? bmc.events.slice(-64).filter(isPlainObject).map(e => ({
+    id: text(e.id, 16), date: text(e.date, 32), time: text(e.time, 32),
+    sensor: text(e.sensor), message: text(e.message, 300),
+  })).filter(e => e.id && (e.sensor || e.message)) : [];
+  return { status: bmc.status, sampledAt: num(bmc.sampledAt) ?? now(), sensors, events };
 }
 
 function sanitizeStats(msg) {

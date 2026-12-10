@@ -11,7 +11,7 @@ export function EventsPage(root) {
   let level = '';
   let category = '';
   let rigId = '';
-  const CATEGORIES = [['', '全部类型'], ['rig', '矿机'], ['agent', '采集端'], ['command', '命令'], ['alert', '告警'], ['config', '配置'], ['auth', '认证'], ['system', '系统']];
+  const CATEGORIES = [['', '全部类型'], ['rig', '矿机'], ['agent', '采集端'], ['bmc', 'BMC'], ['command', '命令'], ['alert', '告警'], ['config', '配置'], ['auth', '认证'], ['system', '系统']];
   const LEVELS = [['', '全部级别'], ['info', '信息'], ['warn', '警告'], ['error', '错误']];
 
   async function load() {
@@ -65,5 +65,5 @@ function levelBadge(level) {
   return h('span', { class: 'badge badge-info' }, '信息');
 }
 function categoryLabel(c) {
-  return { rig: '矿机', agent: '采集端', command: '命令', alert: '告警', config: '配置', auth: '认证', system: '系统' }[c] || c;
+  return { rig: '矿机', agent: '采集端', bmc: 'BMC', command: '命令', alert: '告警', config: '配置', auth: '认证', system: '系统' }[c] || c;
 }

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import { HttpError } from './http.js';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { hashPassword, randomId, now } from '../shared/util.js';
+import { hashPassword, randomId, now, sha256 } from '../shared/util.js';
 
 const SCHEMA = `
 PRAGMA journal_mode = WAL;
@@ -518,6 +518,19 @@ export class DB {
       .run(id, now(), level, category, rigId, rigName, String(message).slice(0, 2000), data ? JSON.stringify(data) : null);
     return id;
   }
+  addBmcEvents(rig, events) {
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO events
+      (id, ts, level, category, rig_id, rig_name, message, data) VALUES (?, ?, 'info', 'bmc', ?, ?, ?, ?)`);
+    const ts = now();
+    this.tx(() => {
+      for (const event of events) {
+        const data = JSON.stringify(event);
+        const id = 'bmc_' + sha256(JSON.stringify([rig.id, event])).slice(0, 32);
+        insert.run(id, ts, rig.id, rig.name, [[event.date, event.time].filter(Boolean).join(' '), event.sensor, event.message].filter(Boolean).join(' · '), data);
+      }
+    });
+  }
+
   listEvents({ limit = 100, before = null, rigId = null, level = null, category = null } = {}) {
     const where = [];
     const args = [];
@@ -525,7 +538,7 @@ export class DB {
     if (rigId) { where.push('rig_id = ?'); args.push(rigId); }
     if (level) { where.push('level = ?'); args.push(level); }
     if (category) { where.push('category = ?'); args.push(category); }
-    const sql = `SELECT * FROM events ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ts DESC LIMIT ?`;
+    const sql = `SELECT * FROM events ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ts DESC, rowid DESC LIMIT ?`;
     return this.db.prepare(sql).all(...args, Math.min(Number(limit) || 100, 1000));
   }
 

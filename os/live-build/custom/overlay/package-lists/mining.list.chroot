@@ -17,6 +17,7 @@ libpci3
 libvulkan1
 vulkan-tools
 lm-sensors
+ipmitool
 smartmontools
 linux-headers-amd64
 linux-image-amd64

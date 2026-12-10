@@ -11,6 +11,7 @@ import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { num, now, sleep, sha256 } from '../shared/util.js';
+import { readBmcTelemetry } from './bmc.js';
 import { probeGpus, applyOc, readCpuSensors, readIpmiPower, isServerPlatform, mergeGpuHotspots } from './gpu.js';
 import { probeMiningNetwork } from './netprobe.js';
 import { collectSystem as collectSystemWin } from './sys.js';
@@ -1095,11 +1096,16 @@ async function buildStats() {
   const tempMax = gpu.gpus.map((g) => num(g.temp)).filter((v) => v !== null);
   const highestGpuTemp = tempMax.length ? Math.max(...tempMax) : null;
   const isServer = isServerPlatform(sys.cpu, sys.os);
+  const bmcEnabled = config.bmcEnabled ?? isServer;
+  const bmc = readBmcTelemetry({ workDir: config.workDir, enabled: bmcEnabled });
   const [cpuSensors, ipmiPower, networkHealth] = await Promise.all([
     readCpuSensors({ workDir: config.workDir, serverUrl: config.serverUrl, token: state.token, log: logger }).catch(() => ({ temp: null, power: null, vrmTemp: null, vrmLabel: null, gpuHotspots: [] })),
-    readIpmiPower({ isServer, workDir: config.workDir }).catch(() => null),
+    readIpmiPower({ isServer: bmcEnabled, workDir: config.workDir }).catch(() => null),
     probeMiningNetwork({ primaryPool: profile?.poolUrl, secondaryPool: secProfile?.poolUrl }).catch(() => null),
   ]);
+  // 一些 BMC 只通过 SDR 提供明确标记的整机读数。
+  const chassisPower = bmc?.sensors.find(s => /^(?:system power|total system power|chassis power|pwr consumption)$/i.test(s.name)
+    && /^(?:w|watts?)$/i.test(s.unit) && s.value > 0 && s.value <= 10000);
   const cpuTemp = cpuSensors?.temp ?? null;
   const cpuPower = cpuSensors?.power ?? null;
   const vrmTemp = cpuSensors?.vrmTemp ?? null;
@@ -1197,12 +1203,13 @@ async function buildStats() {
   const logsHash = sha256(JSON.stringify(logs));
   const secLogsHash = sha256(JSON.stringify(secLogs));
   const updatesHash = sha256(JSON.stringify(available));
+  const bmcHash = sha256(JSON.stringify(bmc));
 
   const payload = {
     type: 'stats',
     seq: ++ctx.seq,
     agent: { systemVersions:state.systemVersions, applied: ctx.applied, version: VERSION, platform: process.platform, hostname: os.hostname(), osImage: osDescription() },
-    system: { ...sys, cpuTemp, cpuPower, vrmTemp, vrmLabel, ipmiPower, isServer, osImage: osDescription() },
+    system: { ...sys, cpuTemp, cpuPower, vrmTemp, vrmLabel, ipmiPower: ipmiPower ?? chassisPower?.value ?? null, isServer, osImage: osDescription() },
     gpus: gpusWithHotspot,
     gpuError: ctx.gpuError,
     networkHealth,
@@ -1220,7 +1227,9 @@ async function buildStats() {
   if (forceFull || secLogsHash !== ctx.lastSentHashes.secLogs) payload.secondaryLogs = secLogs;
   if (forceFull || updatesHash !== ctx.lastSentHashes.updates) payload.availableUpdates = available;
 
-  return { payload, sentHashes: { logs: logsHash, secLogs: secLogsHash, updates: updatesHash }, full: forceFull };
+  if (bmc && (forceFull || bmcHash !== ctx.lastSentHashes.bmc)) payload.bmc = bmc;
+
+  return { payload, sentHashes: { logs: logsHash, secLogs: secLogsHash, updates: updatesHash, bmc: bmcHash }, full: forceFull };
 }
 
 async function heartbeat() {

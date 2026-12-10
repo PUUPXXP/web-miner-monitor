@@ -609,6 +609,12 @@ export class DiagnosticsService {
       ts: e.ts, level: e.level, category: e.category, message: sanitizeText(e.message),
     }));
 
+    const bmcEvents = this.db.listEvents({ limit: 24, rigId: rig.id, category: 'bmc' }).map(e => {
+      let record;
+      try { record = JSON.parse(e.data); } catch { record = null; }
+      return { receivedAt: e.ts, ...record, message: record?.message || e.message };
+    });
+
     const primarySheet = rig.flight_sheet_id ? this.db.getFlightSheet(rig.flight_sheet_id) : null;
     const secondarySheet = rig.secondary_flight_sheet_id ? this.db.getFlightSheet(rig.secondary_flight_sheet_id) : null;
 
@@ -689,6 +695,12 @@ export class DiagnosticsService {
         memTotalMb: live.system.memTotalMb ?? null,
         load: live.system.load ?? null,
       } : null,
+      bmc: {
+        sampledAt: live?.bmc?.sampledAt ?? null,
+        status: live?.bmc?.status ?? null,
+        sensors: (live?.bmc?.sensors || []).filter(s => !/^(?:ok|ns)$/i.test(s.status)).slice(0, 24),
+        events: bmcEvents,
+      },
       gpus: (live?.gpus || []).map((g) => ({
         index: g.index,
         name: g.name,
