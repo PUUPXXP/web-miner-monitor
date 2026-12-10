@@ -150,6 +150,7 @@ async function api(method, apiPath, body, timeout = 20_000, { gzip = false } = {
 async function register() {
   const info = await api('POST', '/api/agent/register', {
     fingerprint: fingerprint(),
+    enrollmentToken: process.env.MM_ENROLLMENT_TOKEN || config.enrollmentToken || undefined,
     hostname: os.hostname(),
     version: VERSION,
     platform: os.platform(),

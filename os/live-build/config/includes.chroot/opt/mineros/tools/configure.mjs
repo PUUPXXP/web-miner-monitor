@@ -16,7 +16,7 @@ if (fs.existsSync(conf)) {
 if (fields.SERVER_URL && cfg.serverUrl && fields.SERVER_URL !== cfg.serverUrl && !fields.RIG_PASSWD) {
   throw new Error('切换服务器请提供新服务器签发的 RIG_PASSWD，避免发送旧凭据');
 }
-for (const [key, field] of Object.entries({ serverUrl: 'SERVER_URL', name: 'RIG_NAME', token: 'RIG_PASSWD', rigId: 'RIG_ID' })) {
+for (const [key, field] of Object.entries({ serverUrl: 'SERVER_URL', name: 'RIG_NAME', token: 'RIG_PASSWD', rigId: 'RIG_ID', enrollmentToken: 'ENROLLMENT_TOKEN' })) {
   if (fields[field]) cfg[key] = fields[field];
 }
 if (!cfg.serverUrl || !['http:', 'https:'].includes(new URL(cfg.serverUrl).protocol)) throw new Error('rig.conf 缺少有效 SERVER_URL');

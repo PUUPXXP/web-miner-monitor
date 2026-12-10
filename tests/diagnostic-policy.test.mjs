@@ -81,3 +81,27 @@ test('scheduled network runs record summaries, queue correlated loss once, and s
   assert.equal(db.getDiagIncident(abnormal.id).status, 'skipped');
   assert.equal(diag.runNetworkAudit({ manual: true }).status, 'queued');
 });
+
+test('report writes are atomic and stale leases cannot submit after the same node reclaims work', t => {
+  const { db, diag, move } = setup(t);
+  const rig = db.createRig({ name: 'lease' });
+  const worker = db.upsertDiagWorker({ id: 'worker', name: 'worker', tokenHash: 'test' });
+  const incidentId = diag.triggerManual(rig.id, 'host').id;
+  const first = diag.claimForWorker(worker).task;
+  move(4);
+  assert.equal(diag.renewLease(worker, incidentId, first.leaseId), false);
+  const second = diag.claimForWorker(worker).task;
+  assert.notEqual(second.leaseId, first.leaseId);
+  const report = { summary: 'test result' };
+  assert.throws(() => diag.submitReport(worker, { incidentId, leaseId: first.leaseId, report }), /租约/);
+  const updateStats = db.bumpDiagWorkerStats;
+  db.bumpDiagWorkerStats = () => { throw new Error('simulated write failure'); };
+  assert.throws(() => diag.submitReport(worker, { incidentId, leaseId: second.leaseId, report }), /simulated write failure/);
+  assert.equal(db.getDiagIncident(incidentId).status, 'claimed');
+  assert.equal(db.listDiagReportsForIncident(incidentId).length, 0);
+  db.bumpDiagWorkerStats = updateStats;
+  const saved = diag.submitReport(worker, { incidentId, leaseId: second.leaseId, report });
+  assert.equal(saved.status, 'analyzed');
+  assert.throws(() => diag.submitReport(worker, { incidentId, leaseId: second.leaseId, report }), /租约/);
+  assert.equal(db.latestDiagReports([incidentId]).get(incidentId).id, saved.report.id);
+});

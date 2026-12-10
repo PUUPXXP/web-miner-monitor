@@ -116,7 +116,7 @@ export function registerDiagRoutes(router, { db, diagnostics, bus, appRoot, publ
     const body = await readBody(req, 32 * 1024);
     const incidentId = String(body?.incidentId || '').trim();
     if (!incidentId) return sendError(res, 400, '缺少 incidentId');
-    const ok = diagnostics.renewLease(w, incidentId);
+    const ok = diagnostics.renewLease(w, incidentId, body?.leaseId);
     if (!ok) return sendError(res, 409, '租约无效或已超时');
     sendJson(res, 200, { ok: true, serverTime: now() });
   });
@@ -160,7 +160,11 @@ export function registerDiagRoutes(router, { db, diagnostics, bus, appRoot, publ
       online: !!(w.enabled && w.last_seen && now() - w.last_seen <= 90_000),
     }));
     const rows = db.listDiagIncidents({ limit, status, rigId });
-    const incidents = rows.map((row) => formatIncidentRow(row, db.listDiagReportsForIncident(row.id)));
+    const latestReports = db.latestDiagReports(rows.map(row => row.id));
+    const incidents = rows.map(row => {
+      const report = latestReports.get(row.id);
+      return formatIncidentRow(row, report ? [report] : []);
+    });
     const summary = db.diagMetricsSummary(sinceMs);
     const settings = diagnostics._settings();
     const networkAudit = diagnostics.networkAuditStatus();

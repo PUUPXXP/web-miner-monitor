@@ -34,6 +34,13 @@ CREATE TABLE IF NOT EXISTS sessions (
   user_agent TEXT
 );
 
+CREATE TABLE IF NOT EXISTS rig_enrollments (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_rig_enrollments_expiry ON rig_enrollments(expires_at);
+
 CREATE TABLE IF NOT EXISTS rigs (
   id             TEXT PRIMARY KEY,
   name           TEXT NOT NULL,
@@ -269,6 +276,7 @@ CREATE TABLE IF NOT EXISTS diag_incidents (
   claimed_by      TEXT,
   claimed_at      INTEGER,
   lease_until     INTEGER,
+  lease_id        TEXT,
   attempts        INTEGER NOT NULL DEFAULT 0,
   last_error      TEXT,
   created_at      INTEGER NOT NULL,
@@ -312,6 +320,9 @@ export class DB {
     // 多进程（采集端心跳 + 定时任务 + 前端）并发写时等待而不是直接报错
     try { this.db.exec('PRAGMA busy_timeout = 5000;'); } catch { /* ignore */ }
     this.db.exec(SCHEMA);
+    if (!this.db.prepare('PRAGMA table_info(diag_incidents)').all().some(c => c.name === 'lease_id')) {
+      this.db.exec('ALTER TABLE diag_incidents ADD COLUMN lease_id TEXT');
+    }
     this._migrate();
     this._prep();
   }
@@ -454,6 +465,26 @@ export class DB {
   }
   deleteSession(token) { this.q.deleteSession.run(token); }
   deleteUserSessions(userId) { this.q.deleteUserSessions.run(userId); }
+
+  issueRigEnrollment(t = now()) {
+    const token = 'enroll_' + randomId(32);
+    const id = randomId(12);
+    const expiresAt = t + 15 * 60_000;
+    this.tx(() => {
+      this.db.prepare('DELETE FROM rig_enrollments WHERE expires_at <= ?').run(t);
+      this.db.prepare('INSERT INTO rig_enrollments VALUES (?, ?, ?)').run(id, sha256(token), expiresAt);
+    });
+    return { id, token, expiresAt };
+  }
+
+  revokeRigEnrollment(id) {
+    return this.db.prepare('DELETE FROM rig_enrollments WHERE id = ?').run(id).changes > 0;
+  }
+
+  consumeRigEnrollment(token, t = now()) {
+    return this.db.prepare('DELETE FROM rig_enrollments WHERE token_hash = ? AND expires_at > ?')
+      .run(sha256(token), t).changes > 0;
+  }
 
   // ── rigs ──
   createRig({ id = null, token = null, name, group = '默认分组', coin = 'XMR', flightSheetId = null, note = '', enabled = 1, maintenance = 0, fingerprint = null }) {
@@ -875,14 +906,14 @@ export class DB {
     });
     return count;
   }
-  claimNextDiagIncident({ workerId, leaseMs = 180_000, maxAttempts = 3 } = {}) {
-    const t = now();
+  claimNextDiagIncident({ workerId, leaseMs = 180_000, maxAttempts = 3, at = now() } = {}) {
+    const t = at;
     return this.tx(() => {
       const next = this.nextDiagIncident(maxAttempts);
       if (!next) return null;
       const res = this.db.prepare(`UPDATE diag_incidents
-        SET status = 'claimed', claimed_by = ?, claimed_at = ?, lease_until = ?, attempts = attempts + 1, updated_at = ?
-        WHERE id = ? AND status = 'queued'`).run(workerId, t, t + leaseMs, t, next.id);
+        SET status = 'claimed', claimed_by = ?, claimed_at = ?, lease_until = ?, lease_id = ?, attempts = attempts + 1, updated_at = ?
+        WHERE id = ? AND status = 'queued'`).run(workerId, t, t + leaseMs, randomId(24), t, next.id);
       if ((res?.changes ?? 0) === 0) return null;
       this.db.prepare("UPDATE diag_workers SET status = 'busy', last_claim_at = ?, last_seen = ?, updated_at = ? WHERE id = ?")
         .run(t, t, t, workerId);
@@ -920,6 +951,18 @@ export class DB {
   listDiagReportsForIncident(incidentId) {
     return this.db.prepare('SELECT * FROM diag_reports WHERE incident_id = ? ORDER BY created_at DESC').all(incidentId);
   }
+  latestDiagReports(incidentIds) {
+    if (!incidentIds.length) return new Map();
+    const params = incidentIds.map(() => '?').join(', ');
+    const rows = this.db.prepare(`SELECT r.* FROM (
+      SELECT DISTINCT incident_id FROM diag_reports WHERE incident_id IN (${params})
+    ) AS picked JOIN diag_reports r ON r.rowid = (
+      SELECT rowid FROM diag_reports WHERE incident_id = picked.incident_id
+      ORDER BY created_at DESC, rowid DESC LIMIT 1
+    )`).all(...incidentIds);
+    return new Map(rows.map(row => [row.incident_id, row]));
+  }
+
   getDiagReport(id) {
     return this.db.prepare('SELECT * FROM diag_reports WHERE id = ?').get(id) || null;
   }
@@ -927,6 +970,16 @@ export class DB {
     return this.db.prepare('UPDATE diag_reports SET verdict = ?, verdict_note = ?, verdict_at = ? WHERE id = ?')
       .run(verdict, note ? String(note).slice(0, 500) : null, now(), id)?.changes ?? 0;
   }
+  purgeDiagHistory(cutoff) {
+    this.tx(() => {
+      const oldIncidents = `SELECT id FROM diag_incidents
+        WHERE updated_at < ? AND status IN ('summary', 'skipped', 'failed', 'analyzed')
+          AND (resolved_at IS NOT NULL OR status = 'summary')`;
+      this.db.prepare(`DELETE FROM diag_reports WHERE incident_id IN (${oldIncidents})`).run(cutoff);
+      this.db.prepare(`DELETE FROM diag_incidents WHERE id IN (${oldIncidents})`).run(cutoff);
+    });
+  }
+
   diagMetricsSummary(sinceMs = 0) {
     const rows = this.db.prepare(`SELECT status, count(*) AS n FROM diag_incidents WHERE created_at >= ? GROUP BY status`).all(sinceMs);
     const byStatus = { queued: 0, claimed: 0, analyzed: 0, failed: 0 };

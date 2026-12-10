@@ -22,6 +22,12 @@ import { SERVER_VERSION } from '../shared/version.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VERSION = SERVER_VERSION;
+let releaseCommit = null;
+try {
+  const release = JSON.parse(fs.readFileSync(path.join(ROOT, 'release.json'), 'utf8'));
+  if (/^[a-f0-9]{40}$/.test(release.commit)) releaseCommit = release.commit;
+} catch { /* 开发目录没有发布清单 */ }
+
 
 // ───────── 日志 ─────────
 const LOG_DIR = process.env.MM_LOG_DIR || path.join(ROOT, 'data', 'logs');
@@ -56,6 +62,7 @@ function loadConfig() {
     adminPassword: pick('MM_ADMIN_PASSWORD', 'adminPassword', ''),
     https: String(pick('MM_HTTPS', 'https', 'false')) === 'true',
     publicUrl: pick('MM_PUBLIC_URL', 'publicUrl', ''),
+    diagRetentionDays: Number(pick('MM_DIAG_RETENTION_DAYS', 'diagRetentionDays', 0)),
     agentAutoRegister: String(pick('MM_AGENT_AUTO_REGISTER', 'agentAutoRegister', 'true')) === 'true',
   };
 }
@@ -148,7 +155,7 @@ async function handleRequest(req, res) {
   res.setHeader('referrer-policy', 'same-origin');
 
   if (p === '/api/health') {
-    return sendJson(res, 200, { ok: true, version: VERSION, uptimeSec: Math.round((now() - startedAt) / 1000) });
+    return sendJson(res, 200, { ok: true, version: VERSION, commit: releaseCommit, uptimeSec: Math.round((now() - startedAt) / 1000) });
   }
 
   if (p.startsWith('/api/')) {
@@ -223,6 +230,9 @@ every(5 * 60_000, () => {
 // 每小时：保留策略与长期无回执命令清理（默认 30 天）
 every(3600_000, () => {
   history.purge();
+  if (Number.isSafeInteger(cfg.diagRetentionDays) && cfg.diagRetentionDays > 0) {
+    db.purgeDiagHistory(now() - cfg.diagRetentionDays * 86400_000);
+  }
   db.expireStaleCommands();
 }, 'purge');
 

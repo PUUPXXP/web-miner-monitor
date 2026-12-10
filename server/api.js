@@ -1,4 +1,6 @@
 import { pickGranularity } from './history.js';
+import { registerEnrollmentRoutes } from './registerEnrollmentRoutes.js';
+import { registerBackupRoutes } from './registerBackupRoutes.js';
 import { registerAgentRoutes } from './registerAgentRoutes.js';
 import { registerUpdateRoutes } from './registerUpdateRoutes.js';
 import { registerSshRoutes } from './ssh.js';
@@ -20,8 +22,6 @@ import { parseAuth, SESSION_TTL } from './auth.js';
 
 const VERSION = SERVER_VERSION;
 const SECRET_FIELDS = ['botToken', 'webhookUrl', 'url', 'secret'];
-const REGISTER_WINDOW_MS = 10 * 60_000;
-const REGISTER_MAX_PER_IP = 20;
 
 export function createApi(ctx) {
   const { db, bus, collector, alerts, history, network, auth, log, appRoot, startedAt } = ctx;
@@ -387,157 +387,8 @@ export function createApi(ctx) {
     res.end(tgz);
   });
 
-  const registerHits = new Map(); // ip -> timestamps[]
-  router.post('/api/agent/register', async (req, res) => {
-    const settings = S();
-    if (!settings.agentAutoRegister) return sendError(res, 403, '未开启自动注册');
-    const ip = clientIp(req) || 'unknown';
-    const t = now();
-    const recent = (registerHits.get(ip) || []).filter((ts) => t - ts < REGISTER_WINDOW_MS);
-    if (recent.length >= REGISTER_MAX_PER_IP) {
-      return sendError(res, 429, '自动注册过于频繁，请稍后再试');
-    }
-    recent.push(t);
-    registerHits.set(ip, recent);
-    if (registerHits.size > 1000) {
-      for (const [k, arr] of registerHits) {
-        const keep = arr.filter((ts) => t - ts < REGISTER_WINDOW_MS);
-        if (keep.length) registerHits.set(k, keep); else registerHits.delete(k);
-      }
-    }
-    const body = await readBody(req);
-    const fingerprint = String(body?.fingerprint || '').trim();
-    const hostname = String(body?.hostname || '').trim().slice(0, 60) || '新矿机';
-    if (!fingerprint) return sendError(res, 400, '缺少机器指纹');
-    let rig = db.rigByFingerprint(fingerprint);
-    if (!rig) {
-      let name = hostname;
-      let i = 2;
-      while (db.listRigs().some((r) => r.name.toLowerCase() === name.toLowerCase())) name = `${hostname}-${i++}`;
-      rig = db.createRig({ name, group: '待分组', coin: 'XMR' });
-      db.bindFingerprint(rig.id, fingerprint);
-      if (['linux', 'win32'].includes(body.platform)) db.updateRig(rig.id, { platform: body.platform });
-      db.addEvent({ level: 'info', category: 'rig', rigId: rig.id, rigName: rig.name, message: '矿机自动注册（新机器）' });
-      bus.broadcast({ type: 'rig.created', rig: collector.publicRig(rig) });
-      return sendJson(res, 200, { rigId: rig.id, token: rig.token, name: rig.name, serverTime: now() });
-    }
-    // 已注册指纹不得凭指纹直接回吐明文密钥，防止伪造指纹窃取矿机身份
-    const callerRig = auth.rigFor(req, new URL(req.url, 'http://x'));
-    if (callerRig && callerRig.id === rig.id) {
-      return sendJson(res, 200, { rigId: rig.id, token: rig.token, name: rig.name, serverTime: now() });
-    }
-    return sendError(res, 409, '该机器指纹已注册；若需重装请在控制台重置密钥或下载专属安装脚本');
-  });
-
-  // 备份 / 恢复
-  router.get('/api/backup', async (req, res) => {
-    const payload = {
-      version: VERSION,
-      exportedAt: now(),
-      rigs: db.listRigs().map(({ token, ...r }) => ({ ...r, token })),
-      flightSheets: db.listFlightSheets().map((s) => ({ ...s, config: safeJson(s.config) })),
-      wallets: db.listWallets(),
-      alertRules: db.listAlertRules().map((r) => ({ ...r, channels: safeJson(r.channels) })),
-      settings: S(),
-    };
-    sendJson(res, 200, payload, { 'content-disposition': `attachment; filename="miner-monitor-backup-${new Date().toISOString().slice(0, 10)}.json"` });
-  });
-
-  router.post('/api/restore', async (req, res) => {
-    const body = await readBody(req, 8 * 1024 * 1024);
-    if (!isPlainObject(body) || !Array.isArray(body.rigs)) return sendError(res, 400, '备份文件格式不正确');
-    const counts = { rigs: 0, flightSheets: 0, wallets: 0, alertRules: 0, settings: 0 };
-    db.tx(() => {
-      if (isPlainObject(body.settings)) {
-        const merged = mergeSettings(S(), body.settings);
-        for (const [k, v] of Object.entries(merged)) {
-          db.setSetting(k, v);
-          counts.settings++;
-        }
-      }
-      if (Array.isArray(body.flightSheets)) {
-        for (const s of body.flightSheets) {
-          if (!s?.name || !isPlainObject(s.config)) continue;
-          if (s.id && db.getFlightSheet(s.id)) continue;
-          db.saveFlightSheet({
-            id: s.id || null,
-            name: String(s.name).slice(0, 60),
-            coin: String(s.coin || 'XMR'),
-            config: s.config,
-            isDefault: s.is_default ? 1 : 0,
-          });
-          counts.flightSheets++;
-        }
-      }
-      if (Array.isArray(body.wallets)) {
-        const existingWallets = db.listWallets();
-        for (const w of body.wallets) {
-          if (!w?.address || !w?.coin) continue;
-          if (existingWallets.some((x) => (w.id && x.id === w.id) || (x.coin === w.coin && x.address === w.address))) continue;
-          db.saveWallet({
-            id: w.id || null,
-            coin: String(w.coin),
-            name: String(w.name || `${w.coin} 钱包`).slice(0, 40),
-            address: String(w.address).trim(),
-            note: String(w.note || '').slice(0, 200),
-          });
-          counts.wallets++;
-        }
-      }
-      if (Array.isArray(body.alertRules)) {
-        const existingRules = db.listAlertRules();
-        for (const a of body.alertRules) {
-          if (!a?.name || !a?.metric) continue;
-          if (a.id && existingRules.some((x) => x.id === a.id)) continue;
-          db.saveAlertRule({
-            id: a.id || null,
-            name: String(a.name).slice(0, 60),
-            metric: String(a.metric),
-            target: String(a.target || 'fleet').slice(0, 80),
-            comparator: ['>', '>=', '<', '<=', '=='].includes(a.comparator) ? a.comparator : '>',
-            threshold: num(a.threshold) ?? 0,
-            durationSec: Math.max(0, Math.round(num(a.duration_sec ?? a.durationSec) ?? 0)),
-            enabled: a.enabled === 0 || a.enabled === false ? 0 : 1,
-            channels: Array.isArray(a.channels) ? a.channels : (safeJson(a.channels) || ['inapp']),
-          });
-          counts.alertRules++;
-        }
-      }
-      for (const r of body.rigs) {
-        if (!r?.name) continue;
-        const exists = db.listRigs().some((x) =>
-          x.name.toLowerCase() === String(r.name).toLowerCase() ||
-          (r.id && x.id === r.id) ||
-          (r.token && x.token === r.token)
-        );
-        if (exists) continue;
-        const fp = r.fingerprint && !db.rigByFingerprint(r.fingerprint) ? r.fingerprint : null;
-        const fsId = r.flight_sheet_id && db.getFlightSheet(r.flight_sheet_id) ? r.flight_sheet_id : null;
-        const secFs = r.secondary_flight_sheet_id ? db.getFlightSheet(r.secondary_flight_sheet_id) : null;
-        const created = db.createRig({
-          id: r.id || null,
-          token: r.token || null,
-          name: String(r.name).slice(0, 60),
-          group: r.group_name || '默认分组',
-          coin: r.coin || 'XMR',
-          flightSheetId: fsId,
-          note: r.note || '',
-          enabled: r.enabled === 0 || r.enabled === false ? 0 : 1,
-          maintenance: r.maintenance ? 1 : 0,
-          fingerprint: fp,
-        });
-        if (secFs && created?.id) {
-          db.updateRig(created.id, {
-            secondary_flight_sheet_id: secFs.id,
-            secondary_coin: r.secondary_coin || secFs.coin,
-          });
-        }
-        counts.rigs++;
-      }
-    });
-    db.addEvent({ level: 'info', category: 'system', message: `从备份恢复 ${counts.rigs} 台矿机、${counts.flightSheets} 个飞行表、${counts.wallets} 个钱包、${counts.alertRules} 条告警规则` });
-    sendJson(res, 200, { ok: true, restored: counts.rigs, counts });
-  });
+  registerEnrollmentRoutes(router, { db, bus, collector, auth, settings: S, publicBase });
+  registerBackupRoutes(router, { db, S, safeJson, mergeSettings, version: VERSION });
 
   // ───────── MinerOS 系统镜像 ─────────
   router.get('/api/os', async (req, res) => {

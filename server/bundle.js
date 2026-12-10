@@ -125,7 +125,7 @@ function sanitizeBaseUrl(raw) {
 }
 
 /** 生成 Windows 一键安装脚本（PowerShell）；token 为空时走自动注册模式 */
-export function installScript({ baseUrl, token = '', rigId = '', name = '', sshPubKey = '', withBom = false }) {
+export function installScript({ baseUrl, token = '', rigId = '', name = '', sshPubKey = '', enrollmentToken = '', withBom = false }) {
   const safeBase = psSingleQuote(sanitizeBaseUrl(baseUrl));
   const safeRigId = psSingleQuote(rigId);
   const safeToken = psSingleQuote(token);
@@ -140,7 +140,7 @@ export function installScript({ baseUrl, token = '', rigId = '', name = '', sshP
     '  $sha = [System.Security.Cryptography.SHA256]::Create()',
     '  $hashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$env:COMPUTERNAME|$guid"))',
     "  $fp = 'mm-' + (-join ($hashBytes | ForEach-Object { $_.ToString('x2') })).Substring(0, 24)",
-    "  $regBody = @{ fingerprint = $fp; hostname = $env:COMPUTERNAME; platform = 'win32' } | ConvertTo-Json -Compress",
+    `  $regBody = @{ fingerprint = $fp; hostname = $env:COMPUTERNAME; platform = 'win32'; enrollmentToken = '${psSingleQuote(enrollmentToken)}' } | ConvertTo-Json -Compress`,
     "  $regRes = Invoke-RestMethod -Method Post -Uri \"$Server/api/agent/register\" -ContentType 'application/json' -Body $regBody -UseBasicParsing -TimeoutSec 30",
     '  $RigId = $regRes.rigId',
     '  $Token = $regRes.token',
@@ -402,8 +402,8 @@ export function installScript({ baseUrl, token = '', rigId = '', name = '', sshP
  * 生成免 ExecutionPolicy 限制的 Windows 双击批处理安装器（.bat，纯 ASCII 无 BOM）
  * 彻底绕过部分 Windows 系统默认 Restricted 执行策略拦截 .ps1 导致的瞬间红字闪退问题
  */
-export function installBatScript({ baseUrl, token = '', rigId = '', name = '', sshPubKey = '' }) {
-  const psContent = installScript({ baseUrl, token, rigId, name, sshPubKey, withBom: true });
+export function installBatScript({ baseUrl, token = '', rigId = '', name = '', sshPubKey = '', enrollmentToken = '' }) {
+  const psContent = installScript({ baseUrl, token, rigId, name, sshPubKey, enrollmentToken, withBom: true });
   const psB64 = Buffer.from(psContent, 'utf8').toString('base64');
   const b64Chunks = psB64.match(/.{1,76}/g) || [];
   const echoB64 = b64Chunks.map((c) => `  echo ${c}`).join('\r\n');

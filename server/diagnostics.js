@@ -1,5 +1,9 @@
 // AI 只读诊断服务：异常探测、事件合并、脱敏证据快照、主备调度与报告校验
 import { now, num, round, randomId, isPlainObject } from '../shared/util.js';
+import { detectSignals } from './diagnosticRules.js';
+import { buildDiagnosticSnapshot, sanitizeText, sanitizeEvidence, sanitizePoolUrl } from './diagnosticEvidence.js';
+
+export { sanitizeText, sanitizeEvidence, sanitizePoolUrl } from './diagnosticEvidence.js';
 
 const TICK_SAMPLE_WINDOW_MS = 60 * 60_000;
 const DEDUP_WINDOW_MS = 30 * 60_000;
@@ -10,76 +14,11 @@ const NETWORK_PROBE_MAX_AGE_MS = 10 * 60_000;
 const WORKER_ONLINE_MS = 90_000;
 const PRIMARY_GRACE_MS = 45_000;
 const DEFAULT_LEASE_MS = 180_000;
-const MAX_SNAPSHOT_BYTES = 64 * 1024;
-
-const SENSITIVE_KEY_RE = /^(pooluser|poolpass|password|password_hash|token|token_hash|secret|authorization|bottoken|webhookurl|apikey|api_key|privatekey|totp_secret|cookie)$/i;
 
 const VALID_SLOTS = new Set(['primary', 'secondary', 'both', 'host', 'network', 'unknown']);
 const VALID_CATEGORIES = new Set(['pool_error', 'driver_gpu', 'thermal', 'config', 'watchdog_loop', 'network', 'miner_crash', 'unknown']);
 const VALID_CONFIDENCE = new Set(['high', 'medium', 'low']);
 const VALID_ACTIONS = new Set(['observe', 'restart_primary', 'restart_secondary', 'check_pool', 'check_cooling', 'check_config', 'check_network', 'manual_inspect']);
-
-/** 矿池地址脱敏：仅保留 host:port，去掉 user:pass@ 与路径参数 */
-export function sanitizePoolUrl(raw) {
-  const s = String(raw || '').trim();
-  if (!s) return null;
-  let out = s.replace(/^[a-z0-9+.-]+:\/\//i, '');
-  const at = out.lastIndexOf('@');
-  if (at >= 0) out = out.slice(at + 1);
-  out = out.split('/')[0].split('?')[0];
-  return out ? out.slice(0, 120) : null;
-}
-
-/** 文本脱敏：屏蔽钱包地址、密钥/密码参数、Bearer Token 与非回环 IPv4 */
-export function sanitizeText(raw) {
-  if (raw === null || raw === undefined) return '';
-  let s = String(raw);
-  // Bearer / 内置前缀令牌
-  s = s.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]');
-  s = s.replace(/\b(rig|diag|sess|sk|tok)_[A-Za-z0-9_-]{8,}\b/g, '$1_[REDACTED]');
-  // 常见矿工命令行凭据参数
-  s = s.replace(/(--?(?:user|pass|password|token|api-key|apikey|wallet|rig-id)|(?:^|\s)-[up])(?:\s+|=)([^\s"'`]+)/gi, (m, flag, val) => {
-    if (/^x$/i.test(val)) return `${flag} ${val}`;
-    return `${flag} [REDACTED]`;
-  });
-  // URL 内嵌 user:pass@host
-  s = s.replace(/([a-z0-9+.-]+:\/\/)([^@\s/]+)@/gi, '$1[REDACTED]@');
-  // 0x 钱包 / 十六进制长串（32+）
-  s = s.replace(/\b0x[0-9a-fA-F]{32,}\b/g, (m) => `${m.slice(0, 6)}…${m.slice(-4)}`);
-  // Base58 长钱包地址（含 Monero 95 位等，>=32 字符且同时含字母和数字）
-  s = s.replace(/\b(?=[A-Za-z0-9]{32,}\b)(?=.*[A-Za-z])(?=.*\d)[1-9A-HJ-NP-Za-km-z]{32,}\b/g, (m) => `${m.slice(0, 6)}…${m.slice(-4)}`);
-  // IPv4 地址脱敏（保留 127.0.0.1 与 0.0.0.0，避免误伤版本号如 1.5.0）
-  s = s.replace(/\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b/g, (ip, a, b, c, d) => {
-    const nums = [Number(a), Number(b), Number(c), Number(d)];
-    if (nums.some((n) => n > 255)) return ip;
-    if (ip === '127.0.0.1' || ip === '0.0.0.0') return ip;
-    return 'x.x.x.x';
-  });
-  return s;
-}
-
-/** 递归脱敏结构化证据对象，绝不保留原始密钥/钱包/口令 */
-export function sanitizeEvidence(value, depth = 0) {
-  if (depth > 8) return '[TRUNCATED]';
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string') return sanitizeText(value);
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
-  if (Array.isArray(value)) return value.map((item) => sanitizeEvidence(item, depth + 1));
-  if (isPlainObject(value)) {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (SENSITIVE_KEY_RE.test(k)) {
-        out[k] = '[REDACTED]';
-      } else if (/poolurl|pool_url/i.test(k) && typeof v === 'string') {
-        out[k] = sanitizePoolUrl(v);
-      } else {
-        out[k] = sanitizeEvidence(v, depth + 1);
-      }
-    }
-    return out;
-  }
-  return sanitizeText(String(value));
-}
 
 /** 规范化并校验诊断报告 JSON，防止模型输出越界或缺失字段 */
 export function validateReportPayload(raw) {
@@ -111,31 +50,10 @@ export function validateReportPayload(raw) {
   };
 }
 
-function avg(arr) {
-  return arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
-}
 
-function summarizeSheet(sheet) {
-  if (!sheet) return null;
-  let cfg = sheet.config;
-  if (typeof cfg === 'string') {
-    try { cfg = JSON.parse(cfg); } catch { cfg = null; }
-  }
-  return {
-    id: sheet.id,
-    name: sheet.name,
-    coin: sheet.coin,
-    miner: cfg?.miner || null,
-    algo: cfg?.algo || null,
-    pool: sanitizePoolUrl(cfg?.poolUrl),
-    tls: !!cfg?.tls,
-    watchdog: cfg?.watchdog ? {
-      enabled: cfg.watchdog.enabled !== false,
-      maxTempC: cfg.watchdog.maxTempC ?? null,
-      minHashratePercent: cfg.watchdog.minHashratePercent ?? null,
-      maxRestartsPerHour: cfg.watchdog.maxRestartsPerHour ?? null,
-    } : null,
-  };
+function ownsLease(incident, worker, leaseId, t) {
+  return incident?.status === 'claimed' && incident.claimed_by === worker.id && incident.lease_until > t
+    && (leaseId == null || incident.lease_id === leaseId);
 }
 
 export class DiagnosticsService {
@@ -212,7 +130,7 @@ export class DiagnosticsService {
       if (!rig.enabled || rig.maintenance) continue;
       const live = this.collector?.live?.get(rig.id) || null;
       const sample = this._recordSample(rig, live, t);
-      const signals = this._detectSignals(rig, live, sample, cfg, t);
+      const signals = this._detectSignals(rig, sample, cfg, t);
       const byScope = this._groupByScope(signals);
 
       for (const scope of ['primary', 'secondary', 'host']) {
@@ -312,204 +230,11 @@ export class DiagnosticsService {
     return t - st.since >= minMs;
   }
 
-  _detectSignals(rig, live, sample, cfg, t) {
-    const signals = [];
-    const win = this.windows.get(rig.id) || [sample];
-    const recent5m = win.filter((x) => x.t >= t - 5 * 60_000);
-    const baselineWin = win.filter((x) => x.t < t - 5 * 60_000 && x.t >= t - 60 * 60_000);
-    const win10m = win.filter((x) => x.t >= t - 10 * 60_000);
-    const win15m = win.filter((x) => x.t >= t - 15 * 60_000);
-
-    // 1. 主机离线 / 频繁掉线
-    const offlineDurMs = !rig.online && rig.last_seen ? t - rig.last_seen : 0;
-    if (!rig.online && offlineDurMs >= cfg.offlineGraceSec * 1000) {
-      signals.push({
-        type: 'offline_sustained',
-        scope: 'host',
-        severity: 'critical',
-        message: `矿机持续离线 ${Math.round(offlineDurMs / 1000)} 秒`,
-        value: Math.round(offlineDurMs / 1000),
-        ts: t,
-      });
-    }
-    let flaps = 0;
-    for (let i = 1; i < win15m.length; i++) {
-      if (win15m[i - 1].online && !win15m[i].online) flaps++;
-    }
-    if (flaps >= 3) {
-      signals.push({
-        type: 'offline_flapping',
-        scope: 'host',
-        severity: 'warning',
-        message: `15 分钟内频繁掉线 ${flaps} 次`,
-        value: flaps,
-        ts: t,
-      });
-    }
-
-    if (rig.online) {
-      // 2. 主矿工异常（停机或算力骤降）
-      const primaryDown = !!rig.flight_sheet_id && (sample.primaryState === 'stopped' || sample.primaryState === 'error');
-      if (this._sustained(rig.id, 'primary_down', primaryDown, cfg.minerDownSec * 1000, t)) {
-        signals.push({
-          type: 'primary_miner_down',
-          scope: 'primary',
-          severity: 'critical',
-          message: `主矿工 (${rig.miner_name || rig.coin}) 状态为 ${sample.primaryState}`,
-          value: sample.primaryHash,
-          ts: t,
-        });
-      }
-      const pBase = avg(baselineWin.map((x) => x.primaryHash).filter((v) => v > 0));
-      const pRec = avg(recent5m.map((x) => x.primaryHash));
-      const pDropPct = pBase && pBase > 0 && pRec !== null ? Math.max(0, (1 - pRec / pBase) * 100) : 0;
-      if (this._sustained(rig.id, 'primary_drop', pBase > 0 && pDropPct >= cfg.hashDropPct, cfg.hashDropSec * 1000, t)) {
-        signals.push({
-          type: 'primary_hashrate_drop',
-          scope: 'primary',
-          severity: pRec === 0 ? 'critical' : 'warning',
-          message: `主矿工算力下降 ${round(pDropPct, 1)}%（近 5m 均值 ${round(pRec, 1)} vs 基线 ${round(pBase, 1)}）`,
-          value: round(pDropPct, 1),
-          ts: t,
-        });
-      }
-
-      // 3. 副矿工异常（双挖场景，如 XMR 稳定但 GPU PRL 消失）
-      if (rig.secondary_flight_sheet_id) {
-        const secDown = sample.secondaryState === 'stopped' || sample.secondaryState === 'error';
-        if (this._sustained(rig.id, 'secondary_down', secDown, cfg.minerDownSec * 1000, t)) {
-          signals.push({
-            type: 'secondary_miner_down',
-            scope: 'secondary',
-            severity: 'critical',
-            message: `副矿工 (${rig.secondary_miner_name || rig.secondary_coin}) 状态为 ${sample.secondaryState}`,
-            value: sample.secondaryHash,
-            ts: t,
-          });
-        }
-        const sBase = avg(baselineWin.filter((x) => x.secondaryConfigured).map((x) => x.secondaryHash).filter((v) => v > 0));
-        const sRec = avg(recent5m.filter((x) => x.secondaryConfigured).map((x) => x.secondaryHash));
-        const sDropPct = sBase && sBase > 0 && sRec !== null ? Math.max(0, (1 - sRec / sBase) * 100) : 0;
-        const sZero = sBase > 0 && sRec === 0;
-        if (this._sustained(rig.id, 'secondary_drop', sBase > 0 && (sZero || sDropPct >= cfg.hashDropPct), cfg.hashDropSec * 1000, t)) {
-          signals.push({
-            type: 'secondary_hashrate_drop',
-            scope: 'secondary',
-            severity: sZero ? 'critical' : 'warning',
-            message: `副矿工 (${rig.secondary_coin}) 算力下降 ${round(sDropPct, 1)}%（近 5m 均值 ${round(sRec, 1)} vs 基线 ${round(sBase, 1)}）`,
-            value: round(sDropPct, 1),
-            ts: t,
-          });
-        }
-      }
-
-      // 4. 滑动窗口增量拒绝率突增（不被历史大基数稀释）
-      if (win10m.length >= 2) {
-        const first = win10m[0];
-        const last = win10m[win10m.length - 1];
-        const dA = Math.max(0, last.primaryAccepted - first.primaryAccepted);
-        const dR = Math.max(0, last.primaryRejected - first.primaryRejected);
-        if (dA + dR >= cfg.minWindowShares) {
-          const pct = (dR / (dA + dR)) * 100;
-          if (pct >= cfg.rejectPct) {
-            signals.push({
-              type: 'window_rejected_spike',
-              scope: 'primary',
-              severity: pct >= 20 ? 'critical' : 'warning',
-              message: `主矿工近 10 分钟拒绝率突增至 ${round(pct, 1)}%（+${dR}/+${dA + dR}）`,
-              value: round(pct, 1),
-              ts: t,
-            });
-          }
-        }
-        if (rig.secondary_flight_sheet_id) {
-          const sdA = Math.max(0, last.secondaryAccepted - first.secondaryAccepted);
-          const sdR = Math.max(0, last.secondaryRejected - first.secondaryRejected);
-          if (sdA + sdR >= cfg.minWindowShares) {
-            const spct = (sdR / (sdA + sdR)) * 100;
-            if (spct >= cfg.rejectPct) {
-              signals.push({
-                type: 'secondary_rejected_spike',
-                scope: 'secondary',
-                severity: spct >= 20 ? 'critical' : 'warning',
-                message: `副矿工近 10 分钟拒绝率突增至 ${round(spct, 1)}%（+${sdR}/+${sdA + sdR}）`,
-                value: round(spct, 1),
-                ts: t,
-              });
-            }
-          }
-        }
-      }
-
-      // 5. 过热（单机独立温度上限优先 > 诊断默认阈值；GPU 核心 / GPU 热点 / CPU 核心 / VRM 供电 分开判定）
-      const rigLimit = num(rig.max_temp_c);
-      const gpuLimit = rigLimit ?? cfg.gpuTempC;
-      const cpuLimit = rigLimit ?? cfg.cpuTempC;
-      const hotGpu = sample.gpuTemp !== null && sample.gpuTemp >= gpuLimit;
-      const hotGpuHotspot = sample.gpuHotspotMax !== null && sample.gpuHotspotMax >= cfg.gpuHotspotTempC;
-      const hotCpu = sample.cpuTemp !== null && sample.cpuTemp >= cpuLimit;
-      const hotVrm = sample.vrmTemp !== null && sample.vrmTemp >= cfg.vrmTempC;
-      const wdHot = sample.watchdogState === 'hot' || sample.watchdogState === 'cooling';
-      if (this._sustained(rig.id, 'thermal_high', hotGpu || hotGpuHotspot || hotCpu || hotVrm || wdHot, cfg.tempSec * 1000, t)) {
-        const parts = [];
-        if (hotGpu) parts.push(`GPU ${sample.gpuTemp}°C (上限 ${gpuLimit}°C)`);
-        if (hotGpuHotspot) parts.push(`GPU 热点 ${sample.gpuHotspotMax}°C`);
-        if (hotCpu) parts.push(`CPU ${sample.cpuTemp}°C (上限 ${cpuLimit}°C)`);
-        if (hotVrm) parts.push(`VRM ${sample.vrmTemp}°C`);
-        if (wdHot) parts.push(`看门狗 ${sample.watchdogState}`);
-        signals.push({
-          type: 'thermal_high',
-          scope: 'host',
-          severity: 'critical',
-          message: `温度过高：${parts.join(' / ')}`,
-          value: Math.max(sample.gpuTemp ?? 0, sample.gpuHotspotMax ?? 0, sample.cpuTemp ?? 0, sample.vrmTemp ?? 0),
-          ts: t,
-        });
-      }
-
-      // 6. 看门狗反复重启 / blocked
-      const minRestarts = win15m.length ? Math.min(...win15m.map((x) => x.watchdogRestarts)) : sample.watchdogRestarts;
-      const deltaRestarts = Math.max(0, sample.watchdogRestarts - minRestarts);
-      if (sample.watchdogState === 'blocked' || deltaRestarts >= cfg.watchdogRestarts15m) {
-        signals.push({
-          type: 'watchdog_loop',
-          scope: 'primary',
-          severity: 'critical',
-          message: sample.watchdogState === 'blocked'
-            ? `看门狗触发重启上限并锁定 (累计重启 ${sample.watchdogRestarts} 次)`
-            : `15 分钟内看门狗反复重启 ${deltaRestarts} 次`,
-          value: deltaRestarts || sample.watchdogRestarts,
-          ts: t,
-        });
-      }
-
-      // 7. 矿池链路持续高丢包（TCP 建连或 ICMP 丢包）
-      const pLoss = Math.max(sample.primaryTcpLoss ?? 0, sample.primaryPingLoss ?? 0);
-      if (this._sustained(rig.id, 'primary_pool_loss', (sample.primaryTcpLoss !== null && sample.primaryTcpLoss >= cfg.poolLossPct) || (sample.primaryPingLoss !== null && sample.primaryPingLoss >= 20), 180_000, t)) {
-        signals.push({
-          type: 'pool_packet_loss',
-          scope: 'primary',
-          severity: pLoss >= 50 ? 'critical' : 'warning',
-          message: `主矿池网络丢包率过高：TCP ${sample.primaryTcpLoss ?? '—'}% / Ping ${sample.primaryPingLoss ?? '—'}%`,
-          value: pLoss,
-          ts: t,
-        });
-      }
-      if (rig.secondary_flight_sheet_id) {
-        const sLoss = Math.max(sample.secondaryTcpLoss ?? 0, sample.secondaryPingLoss ?? 0);
-        if (this._sustained(rig.id, 'secondary_pool_loss', (sample.secondaryTcpLoss !== null && sample.secondaryTcpLoss >= cfg.poolLossPct) || (sample.secondaryPingLoss !== null && sample.secondaryPingLoss >= 20), 180_000, t)) {
-          signals.push({
-            type: 'pool_packet_loss',
-            scope: 'secondary',
-            severity: sLoss >= 50 ? 'critical' : 'warning',
-            message: `副矿池网络丢包率过高：TCP ${sample.secondaryTcpLoss ?? '—'}% / Ping ${sample.secondaryPingLoss ?? '—'}%`,
-            value: sLoss,
-            ts: t,
-          });
-        }
-      }
-    }
-    return signals;
+  _detectSignals(rig, sample, cfg, t) {
+    return detectSignals({ rig, sample, cfg, t,
+      win: this.windows.get(rig.id) || [sample],
+      sustained: (id, key, active, minimum, ts) => this._sustained(id, key, active, minimum, ts),
+    });
   }
 
   _groupByScope(signals) {
@@ -593,153 +318,11 @@ export class DiagnosticsService {
     return created;
   }
 
-  /** 当场冻结并脱敏矿机故障前后上下文快照 */
   buildSnapshot(rig, scope, signals = [], t = this.now()) {
-    const live = this.collector?.live?.get(rig.id) || null;
-    const win = this.windows.get(rig.id) || [];
-    const from = t - 30 * 60_000;
-
-    const rigSamples = this.db.db.prepare(
-      'SELECT ts, hashrate, power, temp, fan FROM rig_samples WHERE rig_id = ? AND ts >= ? ORDER BY ts ASC LIMIT 60'
-    ).all(rig.id, from);
-    const gpuSamples = this.db.db.prepare(
-      'SELECT ts, gpu_index, name, hashrate, temp, fan, power FROM gpu_samples WHERE rig_id = ? AND ts >= ? ORDER BY ts ASC LIMIT 120'
-    ).all(rig.id, from);
-    const recentEvents = this.db.listEvents({ limit: 20, rigId: rig.id }).map((e) => ({
-      ts: e.ts, level: e.level, category: e.category, message: sanitizeText(e.message),
-    }));
-
-    const bmcEvents = this.db.listEvents({ limit: 24, rigId: rig.id, category: 'bmc' }).map(e => {
-      let record;
-      try { record = JSON.parse(e.data); } catch { record = null; }
-      return { receivedAt: e.ts, ...record, message: record?.message || e.message };
+    return buildDiagnosticSnapshot({
+      db: this.db, live: this.collector?.live?.get(rig.id) || null,
+      win: this.windows.get(rig.id) || [], rig, scope, signals, t,
     });
-
-    const primarySheet = rig.flight_sheet_id ? this.db.getFlightSheet(rig.flight_sheet_id) : null;
-    const secondarySheet = rig.secondary_flight_sheet_id ? this.db.getFlightSheet(rig.secondary_flight_sheet_id) : null;
-
-    const snapshot = {
-      capturedAt: t,
-      scope,
-      rig: {
-        id: rig.id,
-        name: rig.name,
-        group: rig.group_name,
-        online: !!rig.online,
-        lastSeen: rig.last_seen,
-        osInfo: rig.os_info,
-        cpuName: rig.cpu_name,
-        gpuSummary: rig.gpu_summary,
-        gpuCount: rig.gpu_count,
-        agentVersion: rig.agent_version,
-        uptimeSec: rig.uptime_sec,
-        tempMax: rig.temp_max,
-        maxTempC: num(rig.max_temp_c),
-        fanMax: rig.fan_max,
-        powerW: rig.power_w,
-        watchdogRestarts: rig.watchdog_restarts,
-      },
-      primary: {
-        coin: rig.coin,
-        minerName: rig.miner_name,
-        minerState: rig.miner_state,
-        hashrate: rig.total_hashrate,
-        accepted: rig.accepted,
-        rejected: rig.rejected,
-        pool: sanitizePoolUrl(rig.pool_url),
-        liveMiner: live?.miner ? {
-          state: live.miner.state,
-          hashrate: live.miner.hashrate,
-          hashrate10s: live.miner.hashrate10s,
-          hashrate1m: live.miner.hashrate1m,
-          hashrate15m: live.miner.hashrate15m,
-          accepted: live.miner.accepted,
-          rejected: live.miner.rejected,
-          uptimeSec: live.miner.uptimeSec,
-          pid: live.miner.pid,
-          lastError: sanitizeText(live.miner.lastError),
-        } : null,
-        flightSheet: summarizeSheet(primarySheet),
-        logs: (live?.logs || []).slice(-40).map((l) => sanitizeText(l)),
-      },
-      secondary: rig.secondary_flight_sheet_id || live?.secondaryMiner ? {
-        coin: rig.secondary_coin,
-        minerName: rig.secondary_miner_name,
-        minerState: rig.secondary_miner_state,
-        hashrate: rig.secondary_hashrate,
-        accepted: rig.secondary_accepted,
-        rejected: rig.secondary_rejected,
-        pool: sanitizePoolUrl(rig.secondary_pool_url),
-        liveMiner: live?.secondaryMiner ? {
-          state: live.secondaryMiner.state,
-          hashrate: live.secondaryMiner.hashrate,
-          hashrate10s: live.secondaryMiner.hashrate10s,
-          hashrate1m: live.secondaryMiner.hashrate1m,
-          hashrate15m: live.secondaryMiner.hashrate15m,
-          accepted: live.secondaryMiner.accepted,
-          rejected: live.secondaryMiner.rejected,
-          uptimeSec: live.secondaryMiner.uptimeSec,
-          pid: live.secondaryMiner.pid,
-          lastError: sanitizeText(live.secondaryMiner.lastError),
-        } : null,
-        flightSheet: summarizeSheet(secondarySheet),
-        logs: (live?.secondaryLogs || []).slice(-40).map((l) => sanitizeText(l)),
-      } : null,
-      system: live?.system ? {
-        cpuTemp: live.system.cpuTemp ?? null,
-        cpuPower: live.system.cpuPower ?? null,
-        vrmTemp: live.system.vrmTemp ?? null,
-        vrmLabel: live.system.vrmLabel ?? null,
-        ipmiPower: live.system.ipmiPower ?? null,
-        memUsedMb: live.system.memUsedMb ?? null,
-        memTotalMb: live.system.memTotalMb ?? null,
-        load: live.system.load ?? null,
-      } : null,
-      bmc: {
-        sampledAt: live?.bmc?.sampledAt ?? null,
-        status: live?.bmc?.status ?? null,
-        sensors: (live?.bmc?.sensors || []).filter(s => !/^(?:ok|ns)$/i.test(s.status)).slice(0, 24),
-        events: bmcEvents,
-      },
-      gpus: (live?.gpus || []).map((g) => ({
-        index: g.index,
-        name: g.name,
-        temp: g.temp,
-        hotspotTemp: g.hotspotTemp ?? null,
-        memTemp: g.memTemp ?? null,
-        fan: g.fan,
-        power: g.power,
-        hashrate: g.hashrate,
-        util: g.util,
-      })),
-      watchdog: live?.watchdog ? {
-        state: live.watchdog.state,
-        restarts: live.watchdog.restarts,
-        lastRestartAt: live.watchdog.lastRestartAt,
-        reason: sanitizeText(live.watchdog.reason),
-      } : { restarts: rig.watchdog_restarts },
-      networkHealth: live?.networkHealth || null,
-      signals,
-      windowSeries: win.slice(-20).map((s) => ({
-        t: s.t, online: s.online, primaryHash: round(s.primaryHash, 2), secondaryHash: round(s.secondaryHash, 2),
-        primaryAccepted: s.primaryAccepted, primaryRejected: s.primaryRejected,
-        secondaryAccepted: s.secondaryAccepted, secondaryRejected: s.secondaryRejected,
-        gpuTemp: s.gpuTemp, gpuHotspotMax: s.gpuHotspotMax, cpuTemp: s.cpuTemp, vrmTemp: s.vrmTemp, watchdogRestarts: s.watchdogRestarts,
-      })),
-      rigSamples,
-      gpuSamples,
-      recentEvents,
-    };
-
-    const sanitized = sanitizeEvidence(snapshot);
-    const encoded = JSON.stringify(sanitized);
-    if (Buffer.byteLength(encoded) > MAX_SNAPSHOT_BYTES) {
-      sanitized.gpuSamples = sanitized.gpuSamples.slice(-40);
-      sanitized.rigSamples = sanitized.rigSamples.slice(-30);
-      sanitized.primary.logs = sanitized.primary.logs.slice(-20);
-      if (sanitized.secondary) sanitized.secondary.logs = sanitized.secondary.logs.slice(-20);
-    }
-    return sanitized;
   }
 
   /** 定时或手动执行全网网络与矿池丢包巡检（生成一条 scope='network' 的脱敏汇总快照入队） */
@@ -974,7 +557,7 @@ export class DiagnosticsService {
     }
 
     const leaseMs = this._settings().leaseMs;
-    const claimed = this.db.claimNextDiagIncident({ workerId: worker.id, leaseMs, maxAttempts: 3 });
+    const claimed = this.db.claimNextDiagIncident({ workerId: worker.id, leaseMs, maxAttempts: 3, at: t });
     if (!claimed) return { task: null, reason: 'empty' };
 
     let snapshot = null;
@@ -989,6 +572,7 @@ export class DiagnosticsService {
         severity: claimed.severity,
         title: claimed.title,
         leaseUntil: claimed.lease_until,
+        leaseId: claimed.lease_id,
         attempts: claimed.attempts,
         snapshot,
       },
@@ -996,61 +580,63 @@ export class DiagnosticsService {
     };
   }
 
-  renewLease(worker, incidentId) {
+  renewLease(worker, incidentId, leaseId) {
     const t = this.now();
-    const inc = this.db.getDiagIncident(incidentId);
-    if (!inc || inc.status !== 'claimed' || inc.claimed_by !== worker.id) return false;
-    const leaseMs = this._settings().leaseMs;
-    this.db.updateDiagIncident(incidentId, { lease_until: t + leaseMs, updated_at: t });
-    this.db.touchDiagWorkerHeartbeat(worker.id, { status: 'busy' });
-    return true;
+    return this.db.tx(() => {
+      const inc = this.db.getDiagIncident(incidentId);
+      if (!ownsLease(inc, worker, leaseId, t)) return false;
+      this.db.updateDiagIncident(inc.id, { lease_until: t + this._settings().leaseMs, updated_at: t });
+      this.db.touchDiagWorkerHeartbeat(worker.id, { status: 'busy' });
+      return true;
+    });
   }
 
   /** 接收诊断节点提交的结构化报告或错误 */
   submitReport(worker, body = {}) {
     const incidentId = String(body.incidentId || body.incident_id || '').trim();
-    const inc = this.db.getDiagIncident(incidentId);
-    if (!inc) throw new Error('诊断事件不存在');
-    if (inc.status !== 'claimed' || inc.claimed_by !== worker.id) {
-      throw new Error('该事件当前未由本节点持有或租约已失效');
-    }
-
     const t = this.now();
-    if (body.ok === false || body.error) {
-      const errMsg = sanitizeText(String(body.error || '诊断执行失败')).slice(0, 400);
-      this.db.bumpDiagWorkerStats(worker.id, false, errMsg);
-      if ((inc.attempts || 1) < 3) {
-        this.db.requeueDiagIncident(inc.id, { last_error: errMsg });
-        this._notify('diag.updated', { incidentId: inc.id, status: 'queued', error: errMsg });
-        return { ok: true, status: 'requeued' };
+    const failure = body.ok === false || body.error;
+    const validated = failure ? null : validateReportPayload(body.report || body);
+    const result = this.db.tx(() => {
+      const inc = this.db.getDiagIncident(incidentId);
+      if (!inc) throw new Error('诊断事件不存在');
+      if (!ownsLease(inc, worker, body.leaseId, t)) throw new Error('该事件当前未由本节点持有或租约已失效');
+      if (failure) {
+        const error = sanitizeText(String(body.error || '诊断执行失败')).slice(0, 400);
+        this.db.bumpDiagWorkerStats(worker.id, false, error);
+        if (inc.attempts < 3) {
+          this.db.requeueDiagIncident(inc.id, { last_error: error });
+          this.db.skipRecoveredDiagIncidents(t);
+          const status = this.db.getDiagIncident(inc.id).status;
+          return { ok: true, status: status === 'queued' ? 'requeued' : status, error };
+        }
+        this.db.updateDiagIncident(inc.id, { status: 'failed', lease_until: null, last_error: error, updated_at: t });
+        return { ok: true, status: 'failed', error };
       }
-      this.db.updateDiagIncident(inc.id, { status: 'failed', lease_until: null, last_error: errMsg, updated_at: t });
-      this._notify('diag.updated', { incidentId: inc.id, status: 'failed', error: errMsg });
-      return { ok: true, status: 'failed' };
-    }
-
-    const validated = validateReportPayload(body.report || body);
-    const report = this.db.insertDiagReport({
-      incidentId: inc.id,
-      workerId: worker.id,
-      workerName: worker.name,
-      model: body.model ? String(body.model).slice(0, 120) : worker.model,
-      durationMs: num(body.durationMs) ?? (inc.claimed_at ? Math.max(0, t - inc.claimed_at) : null),
-      affectedSlot: validated.affected_slot,
-      category: validated.category,
-      confidence: validated.confidence,
-      summary: validated.summary,
-      rootCause: validated.root_cause,
-      evidenceJson: JSON.stringify(validated.evidence),
-      missingDataJson: JSON.stringify(validated.missing_data),
-      suggestedAction: validated.suggested_action,
-      actionReason: validated.action_reason,
-      rawOutput: body.rawOutput ? sanitizeText(String(body.rawOutput)).slice(0, 8000) : null,
+      const report = this.db.insertDiagReport({
+        incidentId: inc.id,
+        workerId: worker.id,
+        workerName: worker.name,
+        model: body.model ? String(body.model).slice(0, 120) : worker.model,
+        durationMs: num(body.durationMs) ?? (inc.claimed_at ? Math.max(0, t - inc.claimed_at) : null),
+        affectedSlot: validated.affected_slot,
+        category: validated.category,
+        confidence: validated.confidence,
+        summary: validated.summary,
+        rootCause: validated.root_cause,
+        evidenceJson: JSON.stringify(validated.evidence),
+        missingDataJson: JSON.stringify(validated.missing_data),
+        suggestedAction: validated.suggested_action,
+        actionReason: validated.action_reason,
+        rawOutput: body.rawOutput ? sanitizeText(String(body.rawOutput)).slice(0, 8000) : null,
+      });
+      this.db.updateDiagIncident(inc.id, { status: 'analyzed', lease_until: null, last_error: null, updated_at: t });
+      this.db.bumpDiagWorkerStats(worker.id, true);
+      return { ok: true, status: 'analyzed', report };
     });
-    this.db.updateDiagIncident(inc.id, { status: 'analyzed', lease_until: null, last_error: null, updated_at: t });
-    this.db.bumpDiagWorkerStats(worker.id, true);
-    this._notify('diag.updated', { incidentId: inc.id, reportId: report.id, status: 'analyzed' });
-    return { ok: true, status: 'analyzed', report };
+    this._notify('diag.updated', { incidentId, reportId: result.report?.id,
+      status: result.status === 'requeued' ? 'queued' : result.status, error: result.error });
+    return result;
   }
 
   _notify(type, payload) {

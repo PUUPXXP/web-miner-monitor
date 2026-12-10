@@ -80,10 +80,10 @@ node server/app.js
 有两种方式：
 
 **A. 自动注册（推荐）**
-在任意矿机上以管理员身份打开 PowerShell，执行：
+登录中控，从「系统镜像」下载通用 Windows 安装脚本，每次下载带有一个 15 分钟、仅可使用一次的入网凭据。在矿机上以管理员身份运行：
 
 ```powershell
-# 到控制台「矿机 → 添加矿机 → 复制安装脚本」拿完整脚本，核心就是：
+# 运行刚下载的通用安装脚本
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
@@ -106,8 +106,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 .\os\tools\build.ps1
 # 2) 烧到 U 盘（管理员，16GB+）
 .\os\tools\flash-usb.ps1 -Iso .\os\dist\mineros-1.0.0-amd64.iso
-# 3) 写这台矿机的 rig.conf（控制台「系统镜像」页也能下载）
-.\os\tools\make-rigconf.ps1 -Server http://192.168.1.10:8787 -RigName 机房A-01
+# 3) 使用控制台「系统镜像」下载的 rig.conf，或用刚签发的入网凭据生成
+.\os\tools\make-rigconf.ps1 -Server https://你的中控 -RigName 机房A-01 -EnrollmentToken enroll_...
 ```
 
 插到矿机、BIOS 设 USB 启动，30 秒后自动注册上线；屏幕显示 IP，浏览器打开 `http://<IP>:4000` 可看本地面板。
@@ -227,7 +227,7 @@ web-miner-monitor/
 
 | 字段 | 说明 |
 |---|---|
-| `token` / `rigId` | 安装脚本写入；也可留空 + 开启自动注册 |
+| `token` / `rigId` | 安装脚本写入；首次入网可使用 `enrollmentToken` |
 | `intervalSec` | 心跳间隔（服务端可下发覆盖） |
 | `allowReboot` | 是否允许远程重启/关机 |
 | `allowRun` | 是否允许执行自定义 PowerShell 命令 |
@@ -251,7 +251,7 @@ node agent\agent.js --help                                            # 帮助
 ```json
 {
   "serverUrl": "http://192.168.1.10:8787",
-  "token": "rig_xxx 或留空自动注册",
+  "token": "rig_xxx",
   "rigId": "xxx",
   "name": "机房A-01",
   "workDir": "/var/lib/mineros",
@@ -385,3 +385,12 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 启动矿机上的 SSH 服务并启用开机启动，将中控登录公钥配置给矿机的 SSH 用户。中控 OpenSSH 配置中的 `Host miner-<矿机ID>` 仍需设置 `User` 和 `IdentityFile`。通过可信渠道核验矿机的 SSH 主机公钥，并以 `miner-<矿机ID>` 为主机名登记到中控服务账号的 `known_hosts`。每台机器的密钥与矿机 ID 独立绑定。
 
 在 SSH 页面刷新通道状态。通道已连接后，用 `hostname` 验证 SSH 登录及目标身份。外部项目也可通过管理员会话调用 `GET /api/ssh/status` 查询反向通道，执行接口保持一致。
+
+
+### 入网凭据和发布验证
+
+外部安装工具可以用管理员会话调用 `POST /api/rig-enrollments` 签发 15 分钟的一次性凭据，把响应的 `token` 写入采集端 `enrollmentToken` 或环境变量 `MM_ENROLLMENT_TOKEN`。未用凭据可用 `DELETE /api/rig-enrollments/:id` 撤销。已经使用矿机密钥接入的设备继续使用原来的密钥。
+
+运行 `bash scripts/check-project.sh` 可执行语法、回归和独立环境的端到端检查。用 `node scripts/release.mjs build ./release.tar.gz HEAD` 从单一 Git 提交生成包。在 YL2025 用 `bash deploy/apply-release.sh <包路径> <压缩包SHA-256>` 部署。部署会验证包与文件清单，重启后核对健康接口中的提交号，失败时还原部署前文件。
+
+AI 诊断历史默认保留。配置 `MM_DIAG_RETENTION_DAYS` 为正整数后，定时清理会删除超过该期限且已结束的事件及其报告。启用前可通过 SQLite 备份保存完整历史。

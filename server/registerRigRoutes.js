@@ -182,16 +182,22 @@ export function registerRigRoutes(router, { db, bus, collector, S, coins, safeJs
 
   /** 通用 Windows 安装脚本（无需先建矿机，首次运行自动注册） */
   router.get('/api/agent/install.ps1', async (req, res) => {
+    if (req.user?.role !== 'admin') return sendError(res, 403, '需要管理员权限');
+    if (!S().agentAutoRegister) return sendError(res, 403, '未开启新矿机接入');
+    const { token: enrollmentToken } = db.issueRigEnrollment();
     const base = publicBase(req);
-    sendText(res, 200, installScript({ baseUrl: base, sshPubKey: defaultSshPubKey(req), withBom: true }),
-      'text/plain; charset=utf-8', { 'content-disposition': contentDisposition('install-windows-agent.ps1') });
+    sendText(res, 200, installScript({ baseUrl: base, enrollmentToken, sshPubKey: defaultSshPubKey(req), withBom: true }),
+      'text/plain; charset=utf-8', { 'cache-control': 'no-store', 'content-disposition': contentDisposition('install-windows-agent.ps1') });
   });
 
   /** 通用 Windows 双击批处理安装器（免 ExecutionPolicy 限制，自动 UAC 提权防闪退） */
   router.get('/api/agent/install.bat', async (req, res) => {
+    if (req.user?.role !== 'admin') return sendError(res, 403, '需要管理员权限');
+    if (!S().agentAutoRegister) return sendError(res, 403, '未开启新矿机接入');
+    const { token: enrollmentToken } = db.issueRigEnrollment();
     const base = publicBase(req);
-    sendText(res, 200, installBatScript({ baseUrl: base, sshPubKey: defaultSshPubKey(req) }),
-      'text/plain; charset=utf-8', { 'content-disposition': contentDisposition('install-windows-agent.bat') });
+    sendText(res, 200, installBatScript({ baseUrl: base, enrollmentToken, sshPubKey: defaultSshPubKey(req) }),
+      'text/plain; charset=utf-8', { 'cache-control': 'no-store', 'content-disposition': contentDisposition('install-windows-agent.bat') });
   });
 
   // 批量操作

@@ -283,7 +283,7 @@ async function runOnce(cfg, cliVersion) {
   const task = claim.task;
   log('info', `已领取诊断事件 ${task.incidentId} (${task.rigName} / ${task.scope}, 第 ${task.attempts} 次尝试)`);
   const renewTimer = setInterval(() => {
-    postApi(cfg, '/api/diag/worker/renew', { incidentId: task.incidentId }).catch((e) => {
+    postApi(cfg, '/api/diag/worker/renew', { incidentId: task.incidentId, leaseId: task.leaseId }).catch((e) => {
       log('warn', `续租失败: ${e.message}`);
     });
   }, 45_000);
@@ -294,6 +294,7 @@ async function runOnce(cfg, cliVersion) {
     const out = await runDoubao(prompt, cfg);
     await postApi(cfg, '/api/diag/worker/report', {
       incidentId: task.incidentId,
+      leaseId: task.leaseId,
       ok: true,
       durationMs: out.durationMs,
       model: out.model || cfg.model || null,
@@ -306,6 +307,7 @@ async function runOnce(cfg, cliVersion) {
     log('error', `诊断失败 ${task.incidentId}: ${e.message}`);
     await postApi(cfg, '/api/diag/worker/report', {
       incidentId: task.incidentId,
+      leaseId: task.leaseId,
       ok: false,
       error: e.message,
     }).catch((err) => log('error', `回传失败状态异常: ${err.message}`));

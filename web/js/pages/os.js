@@ -55,6 +55,7 @@ export function OsPage(root) {
             ? h('a', { class: 'btn btn-primary', href: '/api/os/download', download: '' }, '⬇ 下载 ISO')
             : null,
           h('a', { class: 'btn', href: '/api/os/agent.tar.gz', download: '' }, '⬇ 离线采集端包'),
+          h('a', { class: 'btn', href: '/api/os/enrollment-conf', download: 'rig.conf' }, '下载新矿机 rig.conf'),
           d.available ? h('a', { class: 'btn', href: '/api/os/sha256', target: '_blank' }, 'SHA256') : null,
         ),
       ),
@@ -398,7 +399,7 @@ export function OsPage(root) {
         h('li', {}, '运行 provision-usb.ps1 -DriveNumber <盘号> -RigConf <配置文件>，创建可写分区后从这只 U 盘启动'),
       ),
       h('div', { class: 'mt-14 dim', style: { fontSize: '12.5px' } },
-        '自动注册也需要服务器地址。首次启动会初始化可写区，之后持续使用同一只 U 盘。'),
+        '新矿机 rig.conf 含 15 分钟一次性凭据。使用旧版镜像时，请先创建矿机，再下载该矿机的专属 rig.conf。'),
     );
   }
 
