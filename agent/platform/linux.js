@@ -140,17 +140,28 @@ export function readAmdSysfs() {
     const index = Number(m[1]);
     const hwmons = readDir(path.join(device, 'hwmon')).filter((x) => x.startsWith('hwmon'));
     let temp = null;
+    let hotspotTemp = null;
+    let memTemp = null;
+    let fallbackTemp = null;
     let fanRpm = null;
     let power = null;
     for (const h of hwmons) {
       const base = path.join(device, 'hwmon', h);
       for (const f of readDir(base)) {
-        if (/^temp\d+_input$/.test(f)) {
+        const tm = /^temp(\d+)_input$/.exec(f);
+        if (tm) {
           const v = Number(readFile(path.join(base, f), '').trim());
-          if (Number.isFinite(v) && v > 0 && v < 150000) temp = Math.round(v / 1000);
+          if (Number.isFinite(v) && v > 0 && v < 150000) {
+            const deg = Math.round(v / 1000);
+            const label = readFile(path.join(base, `temp${tm[1]}_label`), '').trim().toLowerCase();
+            if (label === 'edge') temp = deg;
+            else if (label === 'junction' || label === 'hotspot') hotspotTemp = deg;
+            else if (label === 'mem' || label === 'memory') memTemp = deg;
+            else if (fallbackTemp === null) fallbackTemp = deg;
+          }
         }
         if (/^fan\d+_input$/.test(f)) {
-          const raw = readFile(path.join(base,f), '').trim();
+          const raw = readFile(path.join(base, f), '').trim();
           if (/^\d+$/.test(raw)) fanRpm = Number(raw);
         }
         if (/^power\d+_average$/.test(f)) {
@@ -159,6 +170,7 @@ export function readAmdSysfs() {
         }
       }
     }
+    if (temp === null) temp = fallbackTemp ?? hotspotTemp;
     const name = amdModel(device);
     const memTotalKb = Number(readFile(path.join(device, 'mem_info_vram_total'), '0').trim());
     const memUsedKb = Number(readFile(path.join(device, 'mem_info_vram_used'), '0').trim());
@@ -170,6 +182,8 @@ export function readAmdSysfs() {
       pciBus: readFile(path.join(device, 'uevent')).match(/^PCI_SLOT_NAME=(.+)$/m)?.[1],
       name: name || `AMD GPU ${index}`,
       temp,
+      hotspotTemp,
+      memTemp,
       fan: null, fanRpm,
       power,
       util: null,
@@ -195,4 +209,27 @@ export function readCpuTemp() {
     }
   }
   return highest;
+}
+
+/** 主板 VRM 供电温度（hwmon temp*_label 匹配 vrm/vr mos/mosfet/vsoc/vcore） */
+export function readVrmTemp() {
+  let best = { temp: null, label: null };
+  for (const h of readDir(SYS_ROOT() + '/class/hwmon')) {
+    const hwName = readFile(`${SYS_ROOT()}/class/hwmon/${h}/name`, '').trim();
+    if (/^(k10temp|coretemp|zenpower|amdgpu|nvme|iwlwifi)$/i.test(hwName)) continue;
+    const base = `${SYS_ROOT()}/class/hwmon/${h}`;
+    for (const f of readDir(base)) {
+      const m = /^temp(\d+)_input$/.exec(f);
+      if (!m) continue;
+      const label = readFile(`${base}/temp${m[1]}_label`, '').trim();
+      if (!/(vrm|vr\s*mos|vrm\s*mos|mosfet|vsoc|cpu_vr|vcore)/i.test(label)) continue;
+      const v = Number(readFile(`${base}/${f}`, '').trim());
+      if (!Number.isFinite(v)) continue;
+      const deg = Math.round((v / 1000) * 10) / 10;
+      if (deg > 10 && deg < 140 && (best.temp === null || deg > best.temp)) {
+        best = { temp: deg, label: label.slice(0, 60) };
+      }
+    }
+  }
+  return best;
 }

@@ -26,9 +26,58 @@ export function DashboardPage(root, props = {}) {
   const filterEl = h('div');
   const gridEl = h('div');
   const alertEl = h('div');
-  const listEl = h('div');
-  const rootEl = h('div', {}, statsEl, listMode ? null : chartEl, sectionEl, filterEl, listMode ? listEl : gridEl, listMode ? null : alertEl);
+  const listHeaderEl = h('div');
+  const listTableEl = h('div');
+  const listEl = h('div', {}, listHeaderEl, filterEl, listTableEl);
+  const rootEl = h('div', {}, statsEl, listMode ? null : chartEl, sectionEl, listMode ? null : filterEl, listMode ? listEl : gridEl, listMode ? null : alertEl);
   root.appendChild(rootEl);
+
+  // 持久化筛选栏 DOM：矿机每 5s 心跳重绘时绝不销毁搜索框和下拉框，避免输入失焦或打断选单
+  let filterBarState = null;
+  function ensureFilterBar() {
+    if (filterBarState) return filterBarState;
+    const groupSel = h('select', { class: 'select', style: { width: 'auto', minWidth: '120px' }, onchange: (e) => { groupFilter = e.target.value; scheduleRender(); } });
+    const coinSel = h('select', { class: 'select', style: { width: 'auto' }, onchange: (e) => { coinFilter = e.target.value; scheduleRender(); } });
+    const searchInput = h('input', {
+      class: 'input', style: { width: '200px' }, placeholder: '搜索矿机名称 / IP…', value: search,
+      oninput: debounce((e) => { search = e.target.value.trim(); scheduleRender(); }, 200),
+    });
+    const countSpan = h('span', { class: 'dim', style: { fontSize: '12px' } }, '0 台');
+    const bar = h('div', { class: 'card', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', padding: '10px 12px', marginBottom: '14px' } },
+      groupSel, coinSel, searchInput,
+      h('div', { style: { flex: '1' } }),
+      countSpan,
+    );
+    filterEl.appendChild(bar);
+    filterBarState = { groupSel, coinSel, searchInput, countSpan, lastGroupsSig: '', lastCoinsSig: '' };
+    return filterBarState;
+  }
+
+  function syncFilterBar() {
+    const fb = ensureFilterBar();
+    const s = store.get();
+    const groups = ['全部', ...new Set(s.rigs.map((r) => r.group_name).filter(Boolean))];
+    if (!groups.includes(groupFilter)) groupFilter = '全部';
+    const gSig = groups.join('\0');
+    if (gSig !== fb.lastGroupsSig && document.activeElement !== fb.groupSel) {
+      fb.lastGroupsSig = gSig;
+      clear(fb.groupSel);
+      for (const g of groups) {
+        fb.groupSel.appendChild(h('option', { value: g, selected: g === groupFilter }, g === '全部' ? '全部分组' : g));
+      }
+    }
+    const coinOptions = ['全部', ...new Set(s.rigs.flatMap((r) => [r.coin, r.secondary_flight_sheet_id ? r.secondary_coin : null].filter(Boolean)))];
+    if (!coinOptions.includes(coinFilter)) coinFilter = '全部';
+    const cSig = coinOptions.join('\0');
+    if (cSig !== fb.lastCoinsSig && document.activeElement !== fb.coinSel) {
+      fb.lastCoinsSig = cSig;
+      clear(fb.coinSel);
+      for (const c of coinOptions) {
+        fb.coinSel.appendChild(h('option', { value: c, selected: c === coinFilter }, c === '全部' ? '全部币种' : c));
+      }
+    }
+    fb.countSpan.textContent = `${filteredRigs().length} 台`;
+  }
 
   function scheduleRender() {
     if (renderQueued) return;
@@ -42,19 +91,20 @@ export function DashboardPage(root, props = {}) {
   function render() {
     const s = store.get();
     if (s.loading && !s.rigs.length) {
-      clear(gridEl);
-      gridEl.appendChild(h('div', { class: 'skeleton', style: { height: '120px' } }));
+      clear(listMode ? listTableEl : gridEl);
+      (listMode ? listTableEl : gridEl).appendChild(h('div', { class: 'skeleton', style: { height: '120px' } }));
       return;
     }
     if (listMode) {
-      clear(listEl);
-      listEl.appendChild(pageHeader('矿机', `共 ${s.rigs.length} 台`, [
+      clear(listHeaderEl);
+      listHeaderEl.appendChild(pageHeader('矿机', `共 ${s.rigs.length} 台`, [
         h('button', { class: 'btn btn-primary', onclick: createRigDialog }, '＋ 添加矿机'),
         h('button', { class: 'btn', disabled: !s.rigs.length, onclick: () => sshDialog(s.rigs) }, '批量 SSH'),
         h('button', { class: 'btn', onclick: () => fleetCommand('sync_config') }, '⟳ 全部同步配置'),
       ]));
-      listEl.appendChild(filterBar());
-      listEl.appendChild(rigList());
+      syncFilterBar();
+      clear(listTableEl);
+      listTableEl.appendChild(rigList());
       return;
     }
     clear(statsEl);
@@ -62,8 +112,7 @@ export function DashboardPage(root, props = {}) {
     if (!chart) renderChart();
     clear(sectionEl);
     sectionEl.appendChild(sectionHeader());
-    clear(filterEl);
-    filterEl.appendChild(filterBar());
+    syncFilterBar();
     clear(gridEl);
     gridEl.appendChild(rigGrid());
     clear(alertEl);
@@ -132,29 +181,6 @@ export function DashboardPage(root, props = {}) {
   }
 
   // ───────── 过滤 ─────────
-  function filterBar() {
-    const s = store.get();
-    const groups = ['全部', ...new Set(s.rigs.map((r) => r.group_name).filter(Boolean))];
-    const sel = h('select', { class: 'select', style: { width: 'auto', minWidth: '120px' }, onchange: (e) => { groupFilter = e.target.value; scheduleRender(); } },
-      ...groups.map((g) => h('option', { value: g, selected: g === groupFilter }, g === '全部' ? '全部分组' : g)),
-    );
-    // 双挖：副币种也进入筛选列表
-    const coinOptions = ['全部', ...new Set(s.rigs.flatMap((r) => [r.coin, r.secondary_flight_sheet_id ? r.secondary_coin : null].filter(Boolean)))];
-    if (!coinOptions.includes(coinFilter)) coinFilter = '全部';
-    const coinSel = h('select', { class: 'select', style: { width: 'auto' }, onchange: (e) => { coinFilter = e.target.value; scheduleRender(); } },
-      ...coinOptions.map((c) => h('option', { value: c, selected: c === coinFilter }, c === '全部' ? '全部币种' : c)),
-    );
-    const input = h('input', {
-      class: 'input', style: { width: '200px' }, placeholder: '搜索矿机名称 / IP…', value: search,
-      oninput: debounce((e) => { search = e.target.value.trim(); scheduleRender(); }, 200),
-    });
-    return h('div', { class: 'card', style: { display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap', padding: '10px 12px', marginBottom: '14px' } },
-      sel, coinSel, input,
-      h('div', { style: { flex: '1' } }),
-      h('span', { class: 'dim', style: { fontSize: '12px' } }, `${filteredRigs().length} 台`),
-    );
-  }
-
   function filteredRigs() {
     return store.get().rigs.filter((r) => {
       if (groupFilter !== '全部' && r.group_name !== groupFilter) return false;

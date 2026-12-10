@@ -10,7 +10,8 @@ import { gzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { execFile, spawn } from 'node:child_process';
 import { num, now, sleep, sha256 } from '../shared/util.js';
-import { probeGpus, applyOc, readCpuSensors, readIpmiPower, isServerPlatform } from './gpu.js';
+import { probeGpus, applyOc, readCpuSensors, readIpmiPower, isServerPlatform, mergeGpuHotspots } from './gpu.js';
+import { probeMiningNetwork } from './netprobe.js';
 import { collectSystem as collectSystemWin } from './sys.js';
 import { collectSystem as collectSystemLinux } from './sys-linux.js';
 import { MinerRunner, detectProcesses } from './miner.js';
@@ -1093,16 +1094,21 @@ async function buildStats() {
   const tempMax = gpu.gpus.map((g) => num(g.temp)).filter((v) => v !== null);
   const highestGpuTemp = tempMax.length ? Math.max(...tempMax) : null;
   const isServer = isServerPlatform(sys.cpu, sys.os);
-  const [cpuSensors, ipmiPower] = await Promise.all([
-    readCpuSensors({ workDir: config.workDir, serverUrl: config.serverUrl, token: state.token, log: logger }).catch(() => ({ temp: null, power: null })),
+  const [cpuSensors, ipmiPower, networkHealth] = await Promise.all([
+    readCpuSensors({ workDir: config.workDir, serverUrl: config.serverUrl, token: state.token, log: logger }).catch(() => ({ temp: null, power: null, vrmTemp: null, vrmLabel: null, gpuHotspots: [] })),
     readIpmiPower({ isServer, workDir: config.workDir }).catch(() => null),
+    probeMiningNetwork({ primaryPool: profile?.poolUrl, secondaryPool: secProfile?.poolUrl }).catch(() => null),
   ]);
   const cpuTemp = cpuSensors?.temp ?? null;
   const cpuPower = cpuSensors?.power ?? null;
+  const vrmTemp = cpuSensors?.vrmTemp ?? null;
+  const vrmLabel = cpuSensors?.vrmLabel ?? null;
+  const gpusWithHotspot = mergeGpuHotspots(gpu.gpus, cpuSensors?.gpuHotspots || []);
 
   // 看门狗：解耦主/副槽位，严格按挖矿币种与设备类型（CPU 90°C / GPU 92°C）绑定对应温度
   const primaryDev = minerDeviceType(profile);
   const secDev = minerDeviceType(secProfile);
+  const rigMaxTemp = num(ctx.config?.maxTempC);
   const [wdResult, secWdResult] = await Promise.all([
     watchdog.check({
       profile,
@@ -1110,6 +1116,7 @@ async function buildStats() {
       stats: { hashrate: hash },
       tempMax: primaryDev === 'cpu' ? cpuTemp : highestGpuTemp,
       deviceType: primaryDev,
+      maxTempOverrideC: rigMaxTemp,
       enabled: !!(ctx.config?.enabled && !ctx.config?.maintenance && profile && !ctx.manualStoppedSlots.has('primary')),
     }),
     secondaryWatchdog.check({
@@ -1118,6 +1125,7 @@ async function buildStats() {
       stats: { hashrate: secHash },
       tempMax: secDev === 'cpu' ? cpuTemp : highestGpuTemp,
       deviceType: secDev,
+      maxTempOverrideC: rigMaxTemp,
       enabled: !!(secProfile && ctx.config?.enabled && !ctx.config?.maintenance && !ctx.manualStoppedSlots.has('secondary')),
     }),
   ]);
@@ -1193,9 +1201,10 @@ async function buildStats() {
     type: 'stats',
     seq: ++ctx.seq,
     agent: { systemVersions:state.systemVersions, applied: ctx.applied, version: VERSION, platform: process.platform, hostname: os.hostname(), osImage: osDescription() },
-    system: { ...sys, cpuTemp, cpuPower, ipmiPower, isServer, osImage: osDescription() },
-    gpus: gpu.gpus,
+    system: { ...sys, cpuTemp, cpuPower, vrmTemp, vrmLabel, ipmiPower, isServer, osImage: osDescription() },
+    gpus: gpusWithHotspot,
     gpuError: ctx.gpuError,
+    networkHealth,
     miner,
     secondaryMiner,
     watchdog: {

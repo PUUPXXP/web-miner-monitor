@@ -12,6 +12,7 @@ import { EventBus } from './events.js';
 import { Collector } from './collector.js';
 import { History } from './history.js';
 import { AlertEngine } from './alerts.js';
+import { DiagnosticsService } from './diagnostics.js';
 import { NetworkStats } from './network.js';
 import { createApi } from './api.js';
 import { serveStatic, sendJson, sendError } from './http.js';
@@ -68,6 +69,8 @@ const collector = new Collector(db, bus, log);
 const history = new History(db);
 const network = new NetworkStats(log);
 const alerts = new AlertEngine(db, bus, collector, log);
+const diagnostics = new DiagnosticsService({ db, bus, collector, history, log });
+alerts.setOnAlert((ctx) => diagnostics.onAlertSignal(ctx));
 const auth = new Auth(db, { https: cfg.https });
 
 // 首次启动创建管理员（未显式配置密码时生成随机密码并写入文件）
@@ -128,7 +131,7 @@ function seedDefaults() {
 }
 seedDefaults();
 
-const api = createApi({ db, bus, collector, alerts, history, network, auth, log, settingsDefaults: { agentAutoRegister: cfg.agentAutoRegister, publicUrl: cfg.publicUrl }, appRoot: ROOT, dataDir: cfg.dataDir, startedAt });
+const api = createApi({ db, bus, collector, alerts, diagnostics, history, network, auth, log, settingsDefaults: { agentAutoRegister: cfg.agentAutoRegister, publicUrl: cfg.publicUrl }, appRoot: ROOT, dataDir: cfg.dataDir, startedAt });
 
 // ───────── HTTP 服务 ─────────
 const inFlight = new Set();
@@ -224,8 +227,11 @@ every(3600_000, () => {
 network.refresh(true).catch(() => {});
 every(5 * 60_000, () => network.refresh().then((n) => bus.broadcast({ type: 'network', price: n.price, net: n.net })).catch(() => {}), 'network');
 
-// 告警检查
+// 告警检查 & AI 只读诊断探针
 alerts.start();
+every(30_000, () => {
+  diagnostics.tick();
+}, 'diagnostics-tick');
 
 // ───────── 启动 ─────────
 function printBanner(port) {

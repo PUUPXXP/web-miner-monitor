@@ -17,34 +17,48 @@ export function RigPage(root, { params }) {
   let gpuCharts = [];
   let tab = 'monitor';
   let pollTimer = null;
-  const el = h('div');
+  const headerEl = h('div');
+  const bodyEl = h('div');
+  const el = h('div', {}, headerEl, bodyEl);
   root.appendChild(el);
   const unsub = [];
 
-  async function load() {
+  async function load({ preserveBody = false } = {}) {
     try {
       detail = await api.rig(id());
-      render();
+      render(!preserveBody);
     } catch (e) {
       toast(e.message, 'err');
     }
   }
   const id = () => rigId;
 
-  function render() {
+  function renderHeader(rig) {
+    clear(headerEl);
+    headerEl.appendChild(header(rig));
+  }
+
+  function renderBody(rig) {
+    gpuCharts.forEach((c) => c.destroy());
+    gpuCharts = [];
+    clear(bodyEl);
+    if (tab === 'monitor') bodyEl.appendChild(monitorTab(rig));
+    else if (tab === 'history') bodyEl.appendChild(historyTab(rig));
+    else if (tab === 'settings') bodyEl.appendChild(settingsTab(rig));
+    else if (tab === 'events') bodyEl.appendChild(eventsTab(rig));
+    else if (tab === 'install') bodyEl.appendChild(installTab(rig));
+  }
+
+  function render(forceBody = true) {
     if (!detail) {
-      clear(el);
-      el.appendChild(h('div', { class: 'skeleton', style: { height: '200px' } }));
+      clear(headerEl);
+      clear(bodyEl);
+      bodyEl.appendChild(h('div', { class: 'skeleton', style: { height: '200px' } }));
       return;
     }
     const rig = store.get().rigMap.get(rigId) || detail.rig;
-    clear(el);
-    el.appendChild(header(rig));
-    if (tab === 'monitor') el.appendChild(monitorTab(rig));
-    else if (tab === 'history') el.appendChild(historyTab(rig));
-    else if (tab === 'settings') el.appendChild(settingsTab(rig));
-    else if (tab === 'events') el.appendChild(eventsTab(rig));
-    else if (tab === 'install') el.appendChild(installTab(rig));
+    renderHeader(rig);
+    if (forceBody) renderBody(rig);
   }
 
   function header(rig) {
@@ -184,6 +198,8 @@ export function RigPage(root, { params }) {
         h('span', { class: 'k' }, '操作系统'), h('span', { class: 'v ellipsis' }, sys.os || rig.os_info || '—'),
         h('span', { class: 'k' }, 'CPU'), h('span', { class: 'v ellipsis', title: sys.cpu || '' }, sys.cpu || rig.cpu_name || '—'),
         h('span', { class: 'k' }, 'CPU 占用'), h('span', { class: 'v' }, sys.cpuLoad != null ? `${sys.cpuLoad}%` : '—'),
+        sys.vrmTemp != null ? h('span', { class: 'k' }, 'VRM 供电温度') : null,
+        sys.vrmTemp != null ? h('span', { class: `v ${hotspotClass(sys.vrmTemp)}` }, `${Math.round(sys.vrmTemp)}°C${sys.vrmLabel ? ` (${sys.vrmLabel})` : ''}`) : null,
         h('span', { class: 'k' }, '内存'), h('span', { class: 'v' }, sys.memUsedMb ? `${(sys.memUsedMb / 1024).toFixed(1)} / ${(sys.memTotalMb / 1024).toFixed(1)} GB` : '—'),
         h('span', { class: 'k' }, '磁盘'), h('span', { class: 'v' }, sys.diskFreeGb != null ? `剩余 ${sys.diskFreeGb} / ${sys.diskTotalGb} GB` : '—'),
         h('span', { class: 'k' }, '开机时长'), h('span', { class: 'v' }, sys.uptimeSec ? fmtDuration(sys.uptimeSec) : '—'),
@@ -253,6 +269,7 @@ export function RigPage(root, { params }) {
       ),
       h('div', { class: 'flex', style: { gap: '14px', flexWrap: 'wrap', marginTop: '8px', fontSize: '12.5px' } },
         h('span', { class: tempClass(cpuTemp) }, `🌡 ${cpuTemp != null ? Math.round(cpuTemp) + '°C' : '—'}`),
+        sys.vrmTemp != null ? h('span', { class: hotspotClass(sys.vrmTemp), title: sys.vrmLabel || 'CPU VRM 供电温度' }, `🔥 VRM ${Math.round(sys.vrmTemp)}°C`) : null,
         h('span', {}, `⚡ ${cpuPower != null ? Math.round(cpuPower) + 'W' : '—'}`),
         h('span', {}, `📈 ${cpuLoad != null ? Math.round(cpuLoad) + '%' : '—'}`),
         h('span', {}, `🧠 ${memPct != null ? Math.round(memPct) + '%' : '—'}`),
@@ -285,6 +302,8 @@ export function RigPage(root, { params }) {
       ),
       h('div', { class: 'flex', style: { gap: '14px', flexWrap: 'wrap', marginTop: '8px', fontSize: '12.5px' } },
         h('span', { class: tempClass(g.temp) }, `🌡 ${g.temp != null ? Math.round(g.temp) + '°C' : '—'}`),
+        g.hotspotTemp != null ? h('span', { class: hotspotClass(g.hotspotTemp), title: 'GPU Hotspot 热点温度' }, `🔥 热点 ${Math.round(g.hotspotTemp)}°C`) : null,
+        g.memTemp != null ? h('span', { class: hotspotClass(g.memTemp), title: 'GPU 显存结温' }, `显存 ${Math.round(g.memTemp)}°C`) : null,
         h('span', {}, `⚡ ${g.power != null ? Math.round(g.power) + 'W' : '—'}`),
         h('span', {}, `🌀 ${g.fanRpm != null ? g.fanRpm + ' RPM' : g.fan != null ? Math.round(g.fan) + '%' : '—'}`),
         h('span', {}, `📈 ${g.util != null ? Math.round(g.util) + '%' : '—'}`),
@@ -377,6 +396,7 @@ export function RigPage(root, { params }) {
     const name = input('名称', rig.name);
     const group = input('分组', rig.group_name || '默认分组');
     const basePowerInput = h('input', { class: 'input', type: 'number', min: '0', max: '2000', placeholder: '留空沿用全局默认（通常 50W）', value: rig.base_power_w != null ? String(rig.base_power_w) : '' });
+    const maxTempInput = h('input', { class: 'input', type: 'number', min: '40', max: '110', step: '0.5', placeholder: '留空沿用飞行表或默认（GPU 92°C / CPU 90°C）', value: rig.max_temp_c != null ? String(rig.max_temp_c) : '' });
     const note = textarea('备注', rig.note || '');
     const enabled = checkbox('启用自动挖矿', rig.enabled);
     const maintenance = checkbox('维护模式（停止矿工并暂停告警）', rig.maintenance);
@@ -385,6 +405,7 @@ export function RigPage(root, { params }) {
     form.append(
       field('矿机名称', name), field('分组', group),
       field('平台基础功耗偏移 (W)', basePowerInput, '无 IPMI 读数时按「GPU + CPU + 本偏移量」估算整机功耗；留空沿用系统全局设置'),
+      field('温度上限保护 (°C)', maxTempInput, '单机独立看门狗温度上限（40~110°C），覆盖飞行表与默认设置；留空则沿用飞行表或默认（GPU 92°C / CPU 90°C）'),
       field('备注', note),
       field('飞行表', sheetSel, '分配后采集端会自动应用对应矿工与矿池配置'),
       field('副飞行表（双挖，可选）', secSheetSel, '配置后采集端同时运行第二个矿工，例如 GPU 挖 PRL + CPU 挖 XMR'),
@@ -395,9 +416,11 @@ export function RigPage(root, { params }) {
           onclick: async () => {
             try {
               const bpRaw = basePowerInput.value.trim();
+              const mtRaw = maxTempInput.value.trim();
               await api.updateRig(rig.id, {
                 name: name[1].value.trim(), group: group[1].value.trim(), note: note[1].value,
                 basePowerW: bpRaw === '' ? null : Number(bpRaw),
+                maxTempC: mtRaw === '' ? null : Number(mtRaw),
                 enabled: enabled[0].checked, maintenance: maintenance[0].checked,
                 flightSheetId: sheetSel.value || null,
                 secondaryFlightSheetId: secSheetSel.value || null,
@@ -461,7 +484,11 @@ export function RigPage(root, { params }) {
   // ───────── 事件 ─────────
   function eventsTab(rig) {
     const wrap = h('div', { class: 'card' });
-    wrap.appendChild(h('div', { class: 'card-title mb-14' }, '事件与命令记录'));
+    wrap.appendChild(h('div', { class: 'card-title mb-14' },
+      h('span', {}, '事件与命令记录'),
+      h('div', { class: 'spacer' }),
+      h('button', { class: 'btn btn-sm', onclick: () => load() }, '↻ 刷新'),
+    ));
     const timeline = h('div', { class: 'timeline' });
     const items = [
       ...(detail?.events || []).map((e) => ({ ts: e.ts, level: e.level, text: e.message })),
@@ -511,13 +538,13 @@ export function RigPage(root, { params }) {
     try {
       const r = await api.command(rigId, type, payload);
       toast(`命令已发送${r.status === 'queued' ? '（离线，排队中）' : ''}`, 'ok');
-      setTimeout(load, 2500);
+      setTimeout(() => load({ preserveBody: tab === 'settings' || tab === 'install' || tab === 'history' }), 2500);
     } catch (e) { toast(e.message, 'err'); }
   }
 
   async function editRig(rig) {
     tab = 'settings';
-    render();
+    render(true);
   }
 
   async function deleteRig(rig) {
@@ -525,6 +552,7 @@ export function RigPage(root, { params }) {
     if (!ok) return;
     try {
       await api.deleteRig(rig.id);
+      store.removeRig(rig.id);
       toast('已删除', 'ok');
       location.hash = '#/rigs';
     } catch (e) { toast(e.message, 'err'); }
@@ -533,16 +561,17 @@ export function RigPage(root, { params }) {
   unsub.push(realtime.on('rig', (r) => {
     if (r.id !== rigId) return;
     if (detail?.rig) detail.rig = { ...detail.rig, ...r };
-    render();
+    // 仅在「监控」页实时重绘主体；停留在设置/历史/事件/安装页时只更新顶部状态栏，绝不打断输入或浏览
+    render(tab === 'monitor');
   }));
   unsub.push(realtime.on('command', (c) => {
     if (c.rigId !== rigId) return;
     toast(`命令${c.status === 'ok' ? '成功' : '失败'}${c.output ? '：' + c.output : ''}`, c.status === 'ok' ? 'ok' : 'err');
-    load();
+    load({ preserveBody: tab === 'settings' || tab === 'install' || tab === 'history' });
   }));
 
   load();
-  pollTimer = setInterval(() => { if (!store.get().realtime) load(); }, 15_000);
+  pollTimer = setInterval(() => { if (!store.get().realtime) load({ preserveBody: tab !== 'monitor' }); }, 15_000);
   return () => { unsub.forEach((f) => f()); clearInterval(pollTimer); gpuCharts.forEach((c) => c.destroy()); };
 }
 
@@ -568,6 +597,15 @@ function labelWrap(inputEl, label) {
 }
 function wdState(s) {
   return { idle: '待机', ok: '正常监控', hot: '过热保护', cooling: '过热冷却中', restarting: '正在重启', blocked: '已暂停（重启过频）', disabled: '已禁用' }[s] || s || '—';
+}
+function hotspotClass(v) {
+  if (v == null || v === '') return 'dim';
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 'dim';
+  if (n >= 100) return 't-crit';
+  if (n >= 92) return 't-hot';
+  if (n >= 82) return 't-warm';
+  return 't-ok';
 }
 function logClass(line) {
   if (/\[error\]|error|fail|denied/i.test(line)) return 'error';

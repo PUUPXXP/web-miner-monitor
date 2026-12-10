@@ -18,6 +18,7 @@ export class Collector {
     this.log = log;
     this.agents = new Map();   // rigId -> { conn?, lastSeen, name }
     this.live = new Map();     // rigId -> 最近一次遥测（内存）
+    this.remoteIps = new Map();// rigId -> 最近来源公网 IP（仅内存，供匿名出口分组）
     this.lastSampleAt = new Map();
     this.lastPersistAt = new Map();
     this._ws = null;
@@ -150,19 +151,28 @@ export class Collector {
   configFor(rig) {
     const sheet = rig.flight_sheet_id ? this.db.getFlightSheet(rig.flight_sheet_id) : null;
     const secondarySheet = rig.secondary_flight_sheet_id ? this.db.getFlightSheet(rig.secondary_flight_sheet_id) : null;
+    const maxTempC = num(rig.max_temp_c);
+    const applyTempOverride = (cfg) => {
+      if (!cfg || maxTempC === null) return cfg;
+      const cloned = structuredClone(cfg);
+      cloned.watchdog = { ...(cloned.watchdog || {}), maxTempC };
+      return cloned;
+    };
     return {
       rigId: rig.id,
       name: rig.name,
       coin: rig.coin,
       enabled: !!rig.enabled,
       maintenance: !!rig.maintenance,
-      flightSheet: sheet ? { revision:this.db.sheetRevision(sheet), id: sheet.id, name: sheet.name, coin: sheet.coin, config: safeJson(sheet.config) } : null,
-      secondaryFlightSheet: secondarySheet ? { revision:this.db.sheetRevision(secondarySheet), id: secondarySheet.id, name: secondarySheet.name, coin: secondarySheet.coin, config: safeJson(secondarySheet.config) } : null,
+      maxTempC,
+      flightSheet: sheet ? { revision:this.db.sheetRevision(sheet), id: sheet.id, name: sheet.name, coin: sheet.coin, config: applyTempOverride(safeJson(sheet.config)) } : null,
+      secondaryFlightSheet: secondarySheet ? { revision:this.db.sheetRevision(secondarySheet), id: secondarySheet.id, name: secondarySheet.name, coin: secondarySheet.coin, config: applyTempOverride(safeJson(secondarySheet.config)) } : null,
       heartbeatSec: num(this.db.setting('heartbeatSec')) ?? 5,
     };
   }
 
   _touch(rigId, { ip = null, source = '' } = {}) {
+    if (ip) this.remoteIps.set(rigId, String(ip).slice(0, 64));
     const rig = this.db.rigById(rigId);
     if (!rig) return;
     const wasOnline = !!rig.online;
@@ -322,6 +332,7 @@ export class Collector {
       secondaryMiner: data.secondaryMiner || null,
       logs: data.logs ?? prev?.logs ?? [],
       secondaryLogs: data.secondaryLogs ?? prev?.secondaryLogs ?? [],
+      networkHealth: data.networkHealth ?? prev?.networkHealth ?? null,
       availableUpdates: data.availableUpdates ?? prev?.availableUpdates ?? null,
       hashrateHistory: [...(prev?.hashrateHistory || []), { t: ts, h: totalHash ?? 0 }].slice(-240),
     };
@@ -477,6 +488,19 @@ export class Collector {
     return sent;
   }
 
+  forgetRig(rigId) {
+    const agent = this.agents.get(rigId);
+    if (agent?.conn) {
+      try { agent.conn.send({ type: 'bye' }); } catch { /* ignore */ }
+      try { agent.conn.close(4002, 'deleted'); } catch { /* ignore */ }
+    }
+    this.agents.delete(rigId);
+    this.live.delete(rigId);
+    this.remoteIps.delete(rigId);
+    this.lastSampleAt.delete(rigId);
+    this.lastPersistAt.delete(rigId);
+  }
+
   isConnected(rigId) {
     const agent = this.agents.get(rigId);
     if (!agent) return false;
@@ -534,6 +558,8 @@ function sanitizeStats(msg) {
       cpuLoad: num(msg.system?.cpuLoad),
       cpuTemp: num(msg.system?.cpuTemp),
       cpuPower: num(msg.system?.cpuPower),
+      vrmTemp: num(msg.system?.vrmTemp),
+      vrmLabel: msg.system?.vrmLabel ? String(msg.system.vrmLabel).slice(0, 60) : null,
       ipmiPower: num(msg.system?.ipmiPower),
       isServer: Boolean(msg.system?.isServer),
       memTotalMb: num(msg.system?.memTotalMb),
@@ -551,6 +577,8 @@ function sanitizeStats(msg) {
       vendor: discreteVendor(String(g.name || '')),
       hashrate: num(g.hashrate),
       temp: num(g.temp),
+      hotspotTemp: num(g.hotspotTemp),
+      memTemp: num(g.memTemp),
       fan: num(g.fan), fanRpm: num(g.fanRpm),
       power: num(g.power),
       util: num(g.util),
@@ -572,6 +600,30 @@ function sanitizeStats(msg) {
       state: String(msg.watchdog?.state || 'idle').slice(0, 20),
     },
     logs: Array.isArray(msg.logs) ? msg.logs.slice(-40).map((l) => String(l).slice(0, 300)) : null,
+    networkHealth: isPlainObject(msg.networkHealth) ? {
+      primary: sanitizeNetProbe(msg.networkHealth.primary),
+      secondary: sanitizeNetProbe(msg.networkHealth.secondary),
+      probedAt: num(msg.networkHealth.probedAt),
+    } : null,
+  };
+}
+
+function sanitizeNetProbe(p) {
+  if (!isPlainObject(p)) return null;
+  let pool = String(p.pool || '').trim().replace(/^[a-z0-9+.-]+:\/\//i, '');
+  const at = pool.lastIndexOf('@');
+  if (at >= 0) pool = pool.slice(at + 1);
+  pool = pool.split('/')[0].split('?')[0].slice(0, 120) || null;
+  return {
+    pool,
+    tcpSent: num(p.tcpSent),
+    tcpOk: num(p.tcpOk),
+    tcpLossPct: num(p.tcpLossPct),
+    tcpAvgMs: num(p.tcpAvgMs),
+    tcpMaxMs: num(p.tcpMaxMs),
+    pingLossPct: num(p.pingLossPct),
+    pingAvgMs: num(p.pingAvgMs),
+    probedAt: num(p.probedAt),
   };
 }
 

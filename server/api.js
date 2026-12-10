@@ -3,12 +3,14 @@ import { registerAgentRoutes } from './registerAgentRoutes.js';
 import { registerUpdateRoutes } from './registerUpdateRoutes.js';
 import { registerSshRoutes } from './ssh.js';
 import { registerRigRoutes } from './registerRigRoutes.js';
+import { registerDiagRoutes } from './registerDiagRoutes.js';
+import { DiagnosticsService } from './diagnostics.js';
 // REST API 路由
 import fs from 'node:fs';
 import path from 'node:path';
 import { makeRouter, sendJson, sendError, sendText, readBody, clientIp, HttpError } from './http.js';
 import { buildAgentZip } from './bundle.js';
-import { now, num, round, isPlainObject, hashPassword, verifyPassword } from '../shared/util.js';
+import { now, num, round, sha256, isPlainObject, hashPassword, verifyPassword } from '../shared/util.js';
 import { COINS, MINERS, POOL_PRESETS, ALGO_PRESETS, pearlSubsidy } from '../shared/miners.js';
 import { buildCoinRegistry, normalizeCoin } from '../shared/coins.js';
 import { SERVER_VERSION, AGENT_VERSION } from '../shared/version.js';
@@ -23,6 +25,7 @@ const REGISTER_MAX_PER_IP = 20;
 
 export function createApi(ctx) {
   const { db, bus, collector, alerts, history, network, auth, log, appRoot, startedAt } = ctx;
+  const diagnostics = ctx.diagnostics || new DiagnosticsService({ db, bus, collector, history, log });
   const router = makeRouter();
   const getSettings = () => db.allSettings();
   const S = () => ({ ...defaultSettings(), ...ctx.settingsDefaults, ...getSettings() });
@@ -230,6 +233,9 @@ export function createApi(ctx) {
         { id: 'temp', label: '最高温度', unit: '°C' },
         { id: 'hashrate_drop', label: '算力下降', unit: '%' },
         { id: 'miner_down', label: '矿工未运行', unit: '' },
+        { id: 'secondary_hashrate_drop', label: '副矿工算力下降', unit: '%' },
+        { id: 'secondary_miner_down', label: '副矿工未运行', unit: '' },
+        { id: 'watchdog_restarts', label: '看门狗重启数', unit: '次' },
         { id: 'power', label: '功耗', unit: 'W' },
         { id: 'rejected', label: '拒绝率', unit: '%' },
       ],
@@ -240,7 +246,7 @@ export function createApi(ctx) {
     const body = await readBody(req);
     const name = String(body?.name || '').trim();
     const metric = String(body?.metric || '');
-    const validMetrics = ['offline', 'temp', 'hashrate_drop', 'miner_down', 'power', 'rejected'];
+    const validMetrics = ['offline', 'temp', 'hashrate_drop', 'miner_down', 'secondary_hashrate_drop', 'secondary_miner_down', 'watchdog_restarts', 'power', 'rejected'];
     if (!name) return sendError(res, 400, '规则名称不能为空');
     if (!validMetrics.includes(metric)) return sendError(res, 400, '不支持的指标');
     const rule = db.saveAlertRule({
@@ -692,12 +698,29 @@ export function createApi(ctx) {
 
   registerAgentRoutes(router, { db, collector, safeJson });
 
+  registerDiagRoutes(router, { db, diagnostics, bus, appRoot, publicBase });
+
   // ───────── 分发 ─────────
   const PUBLIC_PATHS = new Set(['/api/auth/login', '/api/agent/register', '/api/agent/bundle', '/api/health', '/api/os/manifest']);
   // 允许用矿机密钥访问（采集端拉升级清单/回传进度/中转拉取矿工）
   const RIG_TOKEN_PATHS = new Set(['/api/updates/feed', '/api/updates/progress', '/api/updates/download', '/api/miners/auto', '/api/tools/lhm', '/api/agent/bundle', '/api/agent/bundle.tar.gz', '/api/os/agent.tar.gz']);
 
   const agentPosts = new Set(['commands', 'heartbeat', 'command-result', 'event'].map((name) => `/api/agent/${name}`));
+
+  function diagWorkerFrom(req, url) {
+    let raw = String(req.headers['x-diag-token'] || '').trim();
+    if (!raw) {
+      const a = String(req.headers.authorization || '');
+      if (a.toLowerCase().startsWith('bearer ')) raw = a.slice(7).trim();
+    }
+    if (!raw && url.pathname.startsWith('/api/diag/worker/script/')) {
+      raw = String(url.searchParams.get('token') || '').trim();
+    }
+    if (!raw) return null;
+    const worker = db.findDiagWorkerByTokenHash(sha256(raw));
+    if (!worker || !worker.enabled) return null;
+    return worker;
+  }
 
   async function dispatch(req, res, url) {
     const user = auth.userFor(req);
@@ -708,7 +731,14 @@ export function createApi(ctx) {
     req.user = user;
     req.log = log;
 
-    if (agentPosts.has(url.pathname)) {
+    if (url.pathname.startsWith('/api/diag/worker/')) {
+      req.diagWorker = diagWorkerFrom(req, url);
+      const isScriptDownload = req.method === 'GET' && url.pathname.startsWith('/api/diag/worker/script/');
+      if (!req.diagWorker && !(isScriptDownload && user)) {
+        sendError(res, 401, '诊断节点密钥无效');
+        return true;
+      }
+    } else if (agentPosts.has(url.pathname)) {
       req.rig = auth.rigFor(req, url);
       if (!req.rig) { sendError(res, 401, '矿机密钥无效'); return true; }
     } else if (!user && !PUBLIC_PATHS.has(url.pathname)) {

@@ -18,7 +18,7 @@ export class Watchdog {
   }
 
   /** 每次心跳调用。返回是否需要动作（内部已执行或标记） */
-  async check({ profile, minerState, stats, tempMax, deviceType = 'gpu', enabled }) {
+  async check({ profile, minerState, stats, tempMax, deviceType = 'gpu', enabled, maxTempOverrideC = null }) {
     if (!profile || !enabled) {
       this.state = 'idle';
       this.coolingDown = false;
@@ -37,7 +37,7 @@ export class Watchdog {
     const devLabel = isCpu ? 'CPU' : 'GPU';
     const defaultMaxTemp = isCpu ? DEFAULT_CPU_MAX_TEMP_C : DEFAULT_GPU_MAX_TEMP_C;
     const cfg = {
-      maxTempC: num(wd.maxTempC) ?? defaultMaxTemp,
+      maxTempC: num(maxTempOverrideC) ?? num(wd.maxTempC) ?? defaultMaxTemp,
       minHashratePercent: num(wd.minHashratePercent) ?? 60, // 最低算力占比（低于基准该百分比即重启）
       crashRestart: wd.crashRestart !== false,
       restartDelaySec: num(wd.restartDelaySec) ?? 10,

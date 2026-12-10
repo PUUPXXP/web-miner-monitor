@@ -164,10 +164,86 @@ export async function probeGpus() {
   return { vendor: amd.available ? 'amd' : 'none', gpus: amd.gpus || [], procs: [], note: nv.error || amd.note || '未检测到可用的 GPU 监控接口' };
 }
 
-let cpuSensorCache = { at: 0, value: { temp: null, power: null } };
+let cpuSensorCache = { at: 0, value: { temp: null, power: null, vrmTemp: null, vrmLabel: null, gpuHotspots: [] } };
 let linuxRaplPrev = null;
 let ipmiPowerCache = { at: 0, value: null };
 let lhmBootstrapState = { inflight: false, lastTryAt: 0 };
+
+function normGpuName(name) {
+  return String(name || '').toLowerCase().replace(/\b(nvidia|geforce|amd|radeon|intel|arc|laptop gpu|gpu)\b/g, '').replace(/[^a-z0-9]+/g, '');
+}
+
+function validHotTemp(v) {
+  const n = num(v);
+  return n !== null && n > 10 && n < 140 ? round(n, 1) : null;
+}
+
+/** 解析 Windows LHM/WMI 扩展传感器输出（兼容新 JSON 与旧 temp|power 行） */
+export function parseExtendedSensors(stdout) {
+  const empty = { temp: null, power: null, vrmTemp: null, vrmLabel: null, gpuHotspots: [] };
+  const text = String(stdout || '').trim();
+  if (!text) return empty;
+  const lastLine = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop() || '';
+  if (!lastLine) return empty;
+
+  if (lastLine.startsWith('{')) {
+    try {
+      const obj = JSON.parse(lastLine);
+      const tv = num(obj.temp);
+      const pv = num(obj.power);
+      const vrmTemp = validHotTemp(obj.vrmTemp);
+      const vrmLabel = vrmTemp !== null && obj.vrmLabel ? String(obj.vrmLabel).trim().slice(0, 60) : null;
+      const rawGpus = Array.isArray(obj.gpus) ? obj.gpus : (obj.gpus ? [obj.gpus] : []);
+      const gpuHotspots = rawGpus.map((g) => ({
+        name: g?.name ? String(g.name).trim() : '',
+        hotspotTemp: validHotTemp(g?.hotspotTemp),
+        memTemp: validHotTemp(g?.memTemp),
+      })).filter((g) => g.hotspotTemp !== null || g.memTemp !== null);
+      return {
+        temp: tv !== null && tv > 10 && tv < 125 ? round(tv, 1) : null,
+        power: pv !== null && pv > 1 && pv < 1500 ? round(pv, 1) : null,
+        vrmTemp,
+        vrmLabel,
+        gpuHotspots,
+      };
+    } catch { /* fallback below */ }
+  }
+
+  const [ts, psVal] = lastLine.split('|');
+  const tv = num(ts);
+  const pv = num(psVal);
+  return {
+    temp: tv !== null && tv > 10 && tv < 125 ? round(tv, 1) : null,
+    power: pv !== null && pv > 1 && pv < 1500 ? round(pv, 1) : null,
+    vrmTemp: null,
+    vrmLabel: null,
+    gpuHotspots: [],
+  };
+}
+
+/** 将 LHM 采到的 GPU 热点/显存结温合并进 GPU 列表（优先规范化名称匹配，再按索引兜底） */
+export function mergeGpuHotspots(gpus = [], gpuHotspots = []) {
+  if (!Array.isArray(gpus) || !gpus.length || !Array.isArray(gpuHotspots) || !gpuHotspots.length) return gpus;
+  const used = new Set();
+  return gpus.map((g, idx) => {
+    const gNorm = normGpuName(g.name);
+    let matchIdx = -1;
+    if (gNorm) {
+      matchIdx = gpuHotspots.findIndex((h, hi) => !used.has(hi) && normGpuName(h.name) && (normGpuName(h.name) === gNorm || normGpuName(h.name).includes(gNorm) || gNorm.includes(normGpuName(h.name))));
+    }
+    if (matchIdx < 0 && idx < gpuHotspots.length && !used.has(idx)) {
+      matchIdx = idx;
+    }
+    if (matchIdx < 0) return g;
+    used.add(matchIdx);
+    const h = gpuHotspots[matchIdx];
+    return {
+      ...g,
+      hotspotTemp: g.hotspotTemp ?? h.hotspotTemp ?? null,
+      memTemp: g.memTemp ?? h.memTemp ?? null,
+    };
+  });
+}
 
 /** 判定当前矿机是否为服务器平台（EPYC / Xeon / IPMI 设备） */
 export function isServerPlatform(cpuModel = '', osInfo = '') {
@@ -262,21 +338,23 @@ async function ensureLhmDll({ workDir, serverUrl, token, log }) {
   return fs.existsSync(dllPath) ? dllPath : null;
 }
 
-/** 读取 CPU 温度 (°C) 与封装功耗 (W)：Linux 走 hwmon+RAPL；Windows 走 LHM/OHM WMI -> LibreHardwareMonitorLib.dll -> ACPI WMI */
+/** 读取 CPU 温度/功耗、主板 VRM 热点与 GPU 热点/显存结温：Linux 走 hwmon+RAPL；Windows 走 LHM/OHM WMI -> LibreHardwareMonitorLib.dll -> ACPI WMI */
 export async function readCpuSensors({ workDir = '', serverUrl = '', token = '', log = null } = {}) {
-  if (now() - cpuSensorCache.at < 8_000) return cpuSensorCache.value;
+  if (now() - cpuSensorCache.at < 10_000) return cpuSensorCache.value;
   if (process.platform === 'linux') {
     let temp = null;
+    let vrm = { temp: null, label: null };
     try {
       const mod = await import('./platform/linux.js');
       temp = mod.readCpuTemp();
+      vrm = mod.readVrmTemp();
     } catch { temp = null; }
     const power = readLinuxCpuPower();
-    const out = { temp, power };
+    const out = { temp, power, vrmTemp: vrm?.temp ?? null, vrmLabel: vrm?.label ?? null, gpuHotspots: [] };
     cpuSensorCache = { at: now(), value: out };
     return out;
   }
-  if (process.platform !== 'win32') return { temp: null, power: null };
+  if (process.platform !== 'win32') return { temp: null, power: null, vrmTemp: null, vrmLabel: null, gpuHotspots: [] };
 
   const dllPath = workDir ? path.join(workDir, 'tools', 'lhm', 'LibreHardwareMonitorLib.dll') : '';
   if (workDir && serverUrl && !fs.existsSync(dllPath)) {
@@ -286,7 +364,8 @@ export async function readCpuSensors({ workDir = '', serverUrl = '', token = '',
   const safeDll = dllPath.replace(/'/g, "''");
   const ps = [
     "$ErrorActionPreference = 'SilentlyContinue'",
-    '$temp = $null; $pwr = $null',
+    '$temp = $null; $pwr = $null; $vrmTemp = $null; $vrmLabel = $null; $gpuList = @()',
+    '$vrmRe = "VRM|VR\\s*MOS|VRM\\s*MOS|CPU\\s*VR|VSOC|MOSFET|VCore\\s*VR|VR\\s*Loop|VR\\s*VCC"',
     "foreach ($ns in @('root\\LibreHardwareMonitor','root\\OpenHardwareMonitor')) {",
     "  $sensors = Get-CimInstance -Namespace $ns -ClassName Sensor -ErrorAction SilentlyContinue",
     '  if ($sensors) {',
@@ -298,35 +377,82 @@ export async function readCpuSensors({ workDir = '', serverUrl = '', token = '',
     "    $prefP = $cpuP | Where-Object { $_.Name -match 'Package|PPT|Total|CPU' }",
     '    $pickP = if ($prefP) { $prefP } else { $cpuP }',
     '    if ($pickP) { $pwr = ($pickP | Measure-Object -Property Value -Sum).Sum }',
-    '    if ($null -ne $temp -or $null -ne $pwr) { break }',
+    "    $vrmCand = $sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Parent -notmatch 'gpu' -and $_.Name -match $vrmRe -and $_.Value -gt 10 -and $_.Value -lt 140 } | Sort-Object Value -Descending | Select-Object -First 1",
+    '    if ($vrmCand) { $vrmTemp = [double]$vrmCand.Value; $vrmLabel = [string]$vrmCand.Name }',
+    "    $gpuSensors = $sensors | Where-Object { $_.SensorType -eq 'Temperature' -and $_.Parent -match 'gpu' -and $_.Value -gt 10 -and $_.Value -lt 140 }",
+    '    if ($gpuSensors) {',
+    "      $hwList = Get-CimInstance -Namespace $ns -ClassName Hardware -ErrorAction SilentlyContinue | Where-Object { $_.Identifier -match 'gpu' }",
+    '      $byParent = @{}',
+    '      foreach ($gs in $gpuSensors) {',
+    '        if (-not $byParent.ContainsKey($gs.Parent)) { $byParent[$gs.Parent] = @{ name = ""; hotspot = $null; mem = $null } }',
+    "        if ($gs.Name -match 'Hot\\s*Spot|Hotspot|Junction') { $byParent[$gs.Parent].hotspot = [double]$gs.Value }",
+    "        elseif ($gs.Name -match 'Memory|VRAM|Mem\\s*Junction') { $byParent[$gs.Parent].mem = [double]$gs.Value }",
+    '      }',
+    '      foreach ($k in $byParent.Keys) {',
+    '        $hwMatch = $hwList | Where-Object { $_.Identifier -eq $k } | Select-Object -First 1',
+    '        $entry = $byParent[$k]',
+    '        if ($null -ne $entry.hotspot -or $null -ne $entry.mem) {',
+    '          $gpuList += [pscustomobject]@{ name = $(if ($hwMatch) { [string]$hwMatch.Name } else { "" }); hotspotTemp = $entry.hotspot; memTemp = $entry.mem }',
+    '        }',
+    '      }',
+    '    }',
+    '    if ($null -ne $temp -or $null -ne $pwr -or $null -ne $vrmTemp -or $gpuList.Count -gt 0) { break }',
     '  }',
     '}',
     `$dll = '${safeDll}'`,
-    'if (($null -eq $temp -or $null -eq $pwr) -and $dll -and (Test-Path $dll)) {',
+    'if (($null -eq $temp -or $null -eq $pwr -or $null -eq $vrmTemp -or $gpuList.Count -eq 0) -and $dll -and (Test-Path $dll)) {',
+    '  $comp = $null',
     '  try {',
     '    Add-Type -Path $dll -ErrorAction Stop',
     '    $comp = New-Object LibreHardwareMonitor.Hardware.Computer',
     '    $comp.IsCpuEnabled = $true',
+    '    $comp.IsGpuEnabled = $true',
+    '    $comp.IsMotherboardEnabled = $true',
     '    $comp.Open()',
-    '    $tVals = @(); $tPref = @(); $pPkg = @(); $pAll = @()',
+    '    $tVals = @(); $tPref = @(); $pPkg = @(); $pAll = @(); $vrmHits = @(); $dllGpus = @()',
+    '    function Collect-Sensors($hwNode) {',
+    '      $hwNode.Update()',
+    '      $list = @($hwNode.Sensors)',
+    '      foreach ($sub in $hwNode.SubHardware) { $list += Collect-Sensors $sub }',
+    '      return $list',
+    '    }',
     '    foreach ($hw in $comp.Hardware) {',
-    '      $hw.Update()',
-    '      $allSensors = @($hw.Sensors)',
-    '      foreach ($sub in $hw.SubHardware) { $sub.Update(); $allSensors += @($sub.Sensors) }',
-    '      foreach ($s in $allSensors) {',
-    '        if ($null -eq $s.Value) { continue }',
-    '        $st = $s.SensorType.ToString()',
-    '        $v = [double]$s.Value',
-    "        if ($st -eq 'Temperature' -and $v -gt 10 -and $v -lt 125) {",
-    '          $tVals += $v',
-    "          if ($s.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CCD') { $tPref += $v }",
-    "        } elseif ($st -eq 'Power' -and $v -gt 1 -and $v -lt 1500) {",
-    '          $pAll += $v',
-    "          if ($s.Name -match 'Package|PPT|CPU Total') { $pPkg += $v }",
+    '      $hwType = $hw.HardwareType.ToString()',
+    '      $allSensors = Collect-Sensors $hw',
+    '      if ($hwType -match "Cpu") {',
+    '        foreach ($s in $allSensors) {',
+    '          if ($null -eq $s.Value) { continue }',
+    '          $st = $s.SensorType.ToString(); $v = [double]$s.Value',
+    "          if ($st -eq 'Temperature' -and $v -gt 10 -and $v -lt 125) {",
+    '            $tVals += $v',
+    "            if ($s.Name -match 'Tctl|Tdie|Package|Core Max|Core Average|CCD') { $tPref += $v }",
+    "          } elseif ($st -eq 'Power' -and $v -gt 1 -and $v -lt 1500) {",
+    '            $pAll += $v',
+    "            if ($s.Name -match 'Package|PPT|CPU Total') { $pPkg += $v }",
+    '          }',
+    '        }',
+    '      } elseif ($hwType -match "Gpu") {',
+    '        $gHot = $null; $gMem = $null',
+    '        foreach ($s in $allSensors) {',
+    '          if ($null -eq $s.Value -or $s.SensorType.ToString() -ne "Temperature") { continue }',
+    '          $v = [double]$s.Value',
+    '          if ($v -le 10 -or $v -ge 140) { continue }',
+    "          if ($s.Name -match 'Hot\\s*Spot|Hotspot|Junction') { $gHot = $v }",
+    "          elseif ($s.Name -match 'Memory|VRAM|Mem\\s*Junction') { $gMem = $v }",
+    '        }',
+    '        if ($null -ne $gHot -or $null -ne $gMem) {',
+    '          $dllGpus += [pscustomobject]@{ name = [string]$hw.Name; hotspotTemp = $gHot; memTemp = $gMem }',
+    '        }',
+    '      } elseif ($hwType -match "Motherboard|SuperIO|EmbeddedController") {',
+    '        foreach ($s in $allSensors) {',
+    '          if ($null -eq $s.Value -or $s.SensorType.ToString() -ne "Temperature") { continue }',
+    '          $v = [double]$s.Value',
+    '          if ($v -gt 10 -and $v -lt 140 -and $s.Name -match $vrmRe) {',
+    '            $vrmHits += [pscustomobject]@{ temp = $v; label = [string]$s.Name }',
+    '          }',
     '        }',
     '      }',
     '    }',
-    '    $comp.Close()',
     '    if ($null -eq $temp) {',
     '      $pickT = if ($tPref.Count -gt 0) { $tPref } else { $tVals }',
     '      if ($pickT.Count -gt 0) { $temp = ($pickT | Measure-Object -Maximum).Maximum }',
@@ -335,7 +461,14 @@ export async function readCpuSensors({ workDir = '', serverUrl = '', token = '',
     '      if ($pPkg.Count -gt 0) { $pwr = ($pPkg | Measure-Object -Sum).Sum }',
     '      elseif ($pAll.Count -gt 0) { $pwr = ($pAll | Measure-Object -Maximum).Maximum }',
     '    }',
-    '  } catch {}',
+    '    if ($null -eq $vrmTemp -and $vrmHits.Count -gt 0) {',
+    '      $bestVrm = $vrmHits | Sort-Object temp -Descending | Select-Object -First 1',
+    '      $vrmTemp = $bestVrm.temp; $vrmLabel = $bestVrm.label',
+    '    }',
+    '    if ($gpuList.Count -eq 0 -and $dllGpus.Count -gt 0) { $gpuList = $dllGpus }',
+    '  } catch {} finally {',
+    '    if ($comp) { try { $comp.Close() } catch {} }',
+    '  }',
     '}',
     'if ($null -eq $temp) {',
     '  $zones = Get-CimInstance -Namespace root/WMI -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction SilentlyContinue',
@@ -348,23 +481,18 @@ export async function readCpuSensors({ workDir = '', serverUrl = '', token = '',
     '    if ($c.Count -gt 0) { $temp = ($c | Measure-Object -Maximum).Maximum }',
     '  }',
     '}',
-    '$tOut = if ($null -ne $temp) { [math]::Round([double]$temp, 1) } else { "" }',
-    '$pOut = if ($null -ne $pwr) { [math]::Round([double]$pwr, 1) } else { "" }',
-    'Write-Output "$tOut|$pOut"',
+    '$out = [ordered]@{',
+    '  temp = $(if ($null -ne $temp) { [math]::Round([double]$temp, 1) } else { $null })',
+    '  power = $(if ($null -ne $pwr) { [math]::Round([double]$pwr, 1) } else { $null })',
+    '  vrmTemp = $(if ($null -ne $vrmTemp) { [math]::Round([double]$vrmTemp, 1) } else { $null })',
+    '  vrmLabel = $vrmLabel',
+    '  gpus = @($gpuList)',
+    '}',
+    '$out | ConvertTo-Json -Depth 4 -Compress',
   ].join('\n');
 
-  const res = await runPowerShell(ps, { timeout: 10_000 });
-  let temp = null;
-  let power = null;
-  if (res.ok && res.stdout) {
-    const line = String(res.stdout).trim().split(/\r?\n/).pop() || '';
-    const [ts, psVal] = line.split('|');
-    const tv = num(ts);
-    const pv = num(psVal);
-    if (tv !== null && tv > 10 && tv < 125) temp = round(tv, 1);
-    if (pv !== null && pv > 1 && pv < 1500) power = round(pv, 1);
-  }
-  const out = { temp, power };
+  const res = await runPowerShell(ps, { timeout: 15_000 });
+  const out = res.ok ? parseExtendedSensors(res.stdout) : { temp: null, power: null, vrmTemp: null, vrmLabel: null, gpuHotspots: [] };
   cpuSensorCache = { at: now(), value: out };
   return out;
 }

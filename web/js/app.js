@@ -8,6 +8,7 @@ import { DashboardPage } from './pages/dashboard.js';
 import { RigPage } from './pages/rig.js';
 import { FlightSheetsPage } from './pages/flight-sheets.js';
 import { AlertsPage } from './pages/alerts.js';
+import { DiagnosticsPage } from './pages/diagnostics.js';
 import { EventsPage } from './pages/events.js';
 import { SshPage } from './ssh.js';
 import { SettingsPage } from './pages/settings.js';
@@ -20,6 +21,7 @@ const NAV = [
     { path: '/', label: '总览', icon: '◈' },
     { path: '/rigs', label: '矿机', icon: '▦' },
     { path: '/alerts', label: '告警', icon: '⚑' },
+    { path: '/diagnostics', label: 'AI 诊断', icon: '✦' },
     { path: '/events', label: '事件日志', icon: '≡' },
   ] },
   { group: '配置', items: [
@@ -184,6 +186,7 @@ const ROUTES = [
   { pattern: /^\/updates$/, title: '在线升级中心', page: UpdatesPage },
   { pattern: /^\/coins$/, title: '币种管理', page: CoinsPage },
   { pattern: /^\/alerts$/, title: '告警', page: AlertsPage },
+  { pattern: /^\/diagnostics$/, title: 'AI 只读诊断', page: DiagnosticsPage },
   { pattern: /^\/events$/, title: '事件日志', page: EventsPage },
   { pattern: /^\/settings$/, title: '设置', page: SettingsPage },
   { pattern: /^\/ssh$/, title: 'SSH', page: SshPage },

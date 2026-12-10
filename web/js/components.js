@@ -2,13 +2,10 @@
 import { h, clear } from './dom.js';
 import { toast } from './realtime.js';
 
-let openCount = 0;
-
 export function closeModal() {
   const root = document.getElementById('modal-root');
   clear(root);
-  openCount = Math.max(0, openCount - 1);
-  document.body.style.overflow = openCount > 0 ? 'hidden' : '';
+  document.body.style.overflow = '';
 }
 
 /**
@@ -20,11 +17,13 @@ export function openModal({ title, body, footer = null, wide = false, onClose = 
   clear(root);
   const backdrop = h('div', { class: 'modal-backdrop' });
   const modal = h('div', { class: `modal ${wide ? 'wide' : ''}` });
+  let closed = false;
   const close = () => {
+    if (closed) return;
+    closed = true;
     backdrop.remove();
+    document.body.style.overflow = root.childElementCount > 0 ? 'hidden' : '';
     onClose?.();
-    openCount = Math.max(0, openCount - 1);
-    document.body.style.overflow = openCount > 0 ? 'hidden' : '';
   };
   const head = h('div', { class: 'modal-head' },
     h('h3', {}, title),
@@ -39,13 +38,18 @@ export function openModal({ title, body, footer = null, wide = false, onClose = 
   backdrop.appendChild(modal);
   backdrop.addEventListener('mousedown', (e) => { if (e.target === backdrop) close(); });
   root.appendChild(backdrop);
-  openCount += 1;
   document.body.style.overflow = 'hidden';
   return { close, modal, body: bodyEl };
 }
 
 export function confirmDialog({ title = '确认操作', message, okText = '确认', danger = true, detail = null }) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     const { close } = openModal({
       title,
       body: h('div', {},
@@ -53,10 +57,10 @@ export function confirmDialog({ title = '确认操作', message, okText = '确�
         detail ? h('div', { class: 'logview', html: detail }) : null,
       ),
       footer: h('div', { class: 'btn-row' },
-        h('button', { class: 'btn', onclick: () => { close(); resolve(false); } }, '取消'),
-        h('button', { class: `btn ${danger ? 'btn-danger' : 'btn-primary'}`, onclick: () => { close(); resolve(true); } }, okText),
+        h('button', { class: 'btn', onclick: () => { finish(false); close(); } }, '取消'),
+        h('button', { class: `btn ${danger ? 'btn-danger' : 'btn-primary'}`, onclick: () => { finish(true); close(); } }, okText),
       ),
-      onClose: () => resolve(false),
+      onClose: () => finish(false),
     });
   });
 }
@@ -64,6 +68,12 @@ export function confirmDialog({ title = '确认操作', message, okText = '确�
 /** 表单弹窗：fields = [{name,label,type,value,options,placeholder,hint,required,rows}] */
 export function formDialog({ title, fields, okText = '保存', wide = false, onSubmit }) {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
     const inputs = {};
     const form = h('form', { autocomplete: 'off' });
     for (const f of fields) {
@@ -89,6 +99,7 @@ export function formDialog({ title, fields, okText = '保存', wide = false, onS
         f.hint ? h('div', { class: 'hint' }, f.hint) : null,
       ));
     }
+    const okBtn = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => submit() }, okText);
     const submit = async (e) => {
       e?.preventDefault();
       const values = {};
@@ -96,14 +107,16 @@ export function formDialog({ title, fields, okText = '保存', wide = false, onS
         values[k] = el.type === 'checkbox' ? el.checked : el.value;
       }
       const btn = form.querySelector('button[type=submit]');
-      btn.disabled = true;
+      if (btn) btn.disabled = true;
+      okBtn.disabled = true;
       try {
         await onSubmit?.(values);
+        finish(values);
         close();
-        resolve(values);
       } catch (err) {
         toast(err.message || '保存失败', 'err');
-        btn.disabled = false;
+        if (btn) btn.disabled = false;
+        okBtn.disabled = false;
       }
     };
     form.addEventListener('submit', submit);
@@ -113,10 +126,10 @@ export function formDialog({ title, fields, okText = '保存', wide = false, onS
       wide,
       body: form,
       footer: h('div', { class: 'btn-row' },
-        h('button', { class: 'btn', type: 'button', onclick: () => { close(); resolve(null); } }, '取消'),
-        h('button', { class: 'btn btn-primary', type: 'button', onclick: () => submit() }, okText),
+        h('button', { class: 'btn', type: 'button', onclick: () => { finish(null); close(); } }, '取消'),
+        okBtn,
       ),
-      onClose: () => resolve(null),
+      onClose: () => finish(null),
     });
     inputRefFocus(form);
   });

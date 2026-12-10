@@ -232,6 +232,75 @@ CREATE TABLE IF NOT EXISTS update_jobs (
   done_at     INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_update_jobs_rig ON update_jobs(rig_id, created_at DESC);
+
+-- AI 只读诊断：诊断节点（主/副）、故障事件队列与诊断报告
+CREATE TABLE IF NOT EXISTS diag_workers (
+  id              TEXT PRIMARY KEY,
+  name            TEXT NOT NULL,
+  role            TEXT NOT NULL DEFAULT 'backup', -- primary | backup
+  priority        INTEGER NOT NULL DEFAULT 20,
+  token_hash      TEXT NOT NULL UNIQUE,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  status          TEXT NOT NULL DEFAULT 'offline', -- offline | online | busy | disabled
+  cli_version     TEXT,
+  model           TEXT,
+  host_info       TEXT,
+  last_seen       INTEGER,
+  last_claim_at   INTEGER,
+  last_error      TEXT,
+  completed_count INTEGER NOT NULL DEFAULT 0,
+  failed_count    INTEGER NOT NULL DEFAULT 0,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS diag_incidents (
+  id              TEXT PRIMARY KEY,
+  rig_id          TEXT NOT NULL,
+  rig_name        TEXT NOT NULL,
+  scope           TEXT NOT NULL, -- primary | secondary | host
+  dedup_key       TEXT NOT NULL,
+  trigger_source  TEXT NOT NULL, -- probe | alert | manual | replay
+  severity        TEXT NOT NULL DEFAULT 'warning', -- warning | critical
+  title           TEXT NOT NULL,
+  signals_json    TEXT NOT NULL,
+  snapshot_json   TEXT NOT NULL,
+  status          TEXT NOT NULL DEFAULT 'queued', -- queued | claimed | analyzed | failed
+  claimed_by      TEXT,
+  claimed_at      INTEGER,
+  lease_until     INTEGER,
+  attempts        INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  resolved_at     INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_diag_incidents_queue ON diag_incidents(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_diag_incidents_dedup ON diag_incidents(dedup_key, resolved_at, updated_at);
+
+CREATE TABLE IF NOT EXISTS diag_reports (
+  id               TEXT PRIMARY KEY,
+  incident_id      TEXT NOT NULL,
+  worker_id        TEXT NOT NULL,
+  worker_name      TEXT,
+  model            TEXT,
+  duration_ms      INTEGER,
+  affected_slot    TEXT NOT NULL,
+  category         TEXT NOT NULL,
+  confidence       TEXT NOT NULL,
+  summary          TEXT NOT NULL,
+  root_cause       TEXT NOT NULL,
+  evidence_json    TEXT NOT NULL,
+  missing_data_json TEXT NOT NULL,
+  suggested_action TEXT NOT NULL,
+  action_reason    TEXT NOT NULL,
+  raw_output       TEXT,
+  verdict          TEXT, -- accurate | partial | wrong
+  verdict_note     TEXT,
+  verdict_at       INTEGER,
+  created_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_diag_reports_incident ON diag_reports(incident_id, created_at DESC);
 `;
 
 export class DB {
@@ -263,6 +332,8 @@ export class DB {
       ['secondary_accepted', 'INTEGER NOT NULL DEFAULT 0'], ['secondary_rejected', 'INTEGER NOT NULL DEFAULT 0'],
       // 整机功耗估算：单机平台基础功耗偏移量（W），NULL 表示沿用全局默认
       ['base_power_w', 'REAL'],
+      // 单机看门狗温度上限覆盖（°C），NULL 表示沿用飞行表或默认
+      ['max_temp_c', 'REAL'],
     ];
     const cmdCols = this.db.prepare('PRAGMA table_info(commands)').all().map((c) => c.name);
     if (!cmdCols.includes('claimed_at')) this.db.exec('ALTER TABLE commands ADD COLUMN claimed_at INTEGER');
@@ -409,7 +480,7 @@ export class DB {
       'miner_versions', 'update_state', 'os_image_version',
       'secondary_flight_sheet_id', 'secondary_coin', 'secondary_hashrate', 'secondary_miner_name',
       'secondary_miner_state', 'secondary_pool_url', 'secondary_accepted', 'secondary_rejected',
-      'base_power_w',
+      'base_power_w', 'max_temp_c',
     ];
     const sets = [];
     const vals = [];
@@ -424,12 +495,18 @@ export class DB {
     this.db.prepare(`UPDATE rigs SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
   }
   deleteRig(id) {
+    const t = now();
     this.tx(() => {
-      this.db.prepare('DELETE FROM rigs WHERE id = ?').run(id);
       this.db.prepare('DELETE FROM gpu_samples WHERE rig_id = ?').run(id);
       this.db.prepare('DELETE FROM rig_samples WHERE rig_id = ?').run(id);
       this.db.prepare('DELETE FROM rig_buckets WHERE rig_id = ?').run(id);
       this.db.prepare('DELETE FROM commands WHERE rig_id = ?').run(id);
+      this.db.prepare('DELETE FROM sheet_deliveries WHERE rig_id = ?').run(id);
+      this.db.prepare('DELETE FROM sheet_receipts WHERE rig_id = ?').run(id);
+      this.db.prepare('DELETE FROM rollout_members WHERE rig_id = ?').run(id);
+      this.db.prepare("UPDATE alerts SET state = 'resolved', resolved_at = ? WHERE rig_id = ? AND state = 'firing'").run(t, id);
+      this.db.prepare("UPDATE diag_incidents SET status = 'failed', claimed_by = NULL, lease_until = NULL, last_error = '矿机已删除', resolved_at = COALESCE(resolved_at, ?), updated_at = ? WHERE rig_id = ? AND status IN ('queued', 'claimed')").run(t, t, id);
+      this.db.prepare('DELETE FROM rigs WHERE id = ?').run(id);
     });
   }
   groups() { return this.q.allGroups.all().map((r) => r.g); }
@@ -647,6 +724,214 @@ export class DB {
     return this.db.prepare(`SELECT j.*, r.name AS rig_name, m.batch, m.wave, m.state AS rollout_state, a.sha256 FROM update_jobs j
       LEFT JOIN rollout_members m ON m.job_id=j.id LEFT JOIN job_artifacts a ON a.job_id=j.id
       LEFT JOIN rigs r ON r.id = j.rig_id ORDER BY j.created_at DESC LIMIT ?`).all(limit);
+  }
+
+  // ── AI 只读诊断：Workers ──
+  listDiagWorkers() {
+    return this.db.prepare(`SELECT id, name, role, priority, enabled, status, cli_version, model, host_info,
+      last_seen, last_claim_at, last_error, completed_count, failed_count, created_at, updated_at
+      FROM diag_workers ORDER BY priority ASC, created_at ASC`).all();
+  }
+  getDiagWorker(id) {
+    return this.db.prepare(`SELECT id, name, role, priority, enabled, status, cli_version, model, host_info,
+      last_seen, last_claim_at, last_error, completed_count, failed_count, created_at, updated_at
+      FROM diag_workers WHERE id = ?`).get(id) || null;
+  }
+  findDiagWorkerByTokenHash(tokenHash) {
+    if (!tokenHash) return null;
+    return this.db.prepare('SELECT * FROM diag_workers WHERE token_hash = ?').get(tokenHash) || null;
+  }
+  upsertDiagWorker({ id, name, role = 'backup', priority = 20, tokenHash, enabled = 1 }) {
+    const t = now();
+    const exists = this.db.prepare('SELECT id FROM diag_workers WHERE id = ?').get(id);
+    if (exists) {
+      const sets = ['name = ?', 'role = ?', 'priority = ?', 'enabled = ?', 'updated_at = ?'];
+      const vals = [name, role, priority, enabled ? 1 : 0, t];
+      if (tokenHash) { sets.push('token_hash = ?'); vals.push(tokenHash); }
+      if (!enabled) { sets.push("status = 'disabled'"); }
+      vals.push(id);
+      this.db.prepare(`UPDATE diag_workers SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+    } else {
+      this.db.prepare(`INSERT INTO diag_workers(id, name, role, priority, token_hash, enabled, status, created_at, updated_at)
+        VALUES(?,?,?,?,?,?,?, ?, ?)`).run(
+        id, name, role, priority, tokenHash, enabled ? 1 : 0, enabled ? 'offline' : 'disabled', t, t,
+      );
+    }
+    return this.getDiagWorker(id);
+  }
+  deleteDiagWorker(id) {
+    return this.db.prepare('DELETE FROM diag_workers WHERE id = ?').run(id)?.changes ?? 0;
+  }
+  touchDiagWorkerHeartbeat(id, { status = 'online', cliVersion = null, model = null, hostInfo = null, lastError = undefined } = {}) {
+    const t = now();
+    const sets = ['status = ?', 'last_seen = ?', 'updated_at = ?'];
+    const vals = [status, t, t];
+    if (cliVersion !== null && cliVersion !== undefined) { sets.push('cli_version = ?'); vals.push(String(cliVersion).slice(0, 80)); }
+    if (model !== null && model !== undefined) { sets.push('model = ?'); vals.push(String(model).slice(0, 120)); }
+    if (hostInfo !== null && hostInfo !== undefined) { sets.push('host_info = ?'); vals.push(String(hostInfo).slice(0, 200)); }
+    if (lastError !== undefined) { sets.push('last_error = ?'); vals.push(lastError ? String(lastError).slice(0, 400) : null); }
+    vals.push(id);
+    this.db.prepare(`UPDATE diag_workers SET ${sets.join(', ')} WHERE id = ?`).run(...vals);
+  }
+  bumpDiagWorkerStats(id, ok, err = null) {
+    const t = now();
+    if (ok) {
+      this.db.prepare("UPDATE diag_workers SET completed_count = completed_count + 1, status = 'online', last_error = NULL, last_seen = ?, updated_at = ? WHERE id = ?")
+        .run(t, t, id);
+    } else {
+      this.db.prepare("UPDATE diag_workers SET failed_count = failed_count + 1, status = 'online', last_error = ?, last_seen = ?, updated_at = ? WHERE id = ?")
+        .run(err ? String(err).slice(0, 400) : '执行失败', t, t, id);
+    }
+  }
+
+  // ── AI 只读诊断：Incidents ──
+  listDiagIncidents({ limit = 50, status = null, rigId = null } = {}) {
+    const cond = [];
+    const args = [];
+    if (status) { cond.push('status = ?'); args.push(status); }
+    if (rigId) { cond.push('rig_id = ?'); args.push(rigId); }
+    const where = cond.length ? `WHERE ${cond.join(' AND ')}` : '';
+    return this.db.prepare(`SELECT * FROM diag_incidents ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...args, Math.min(Number(limit) || 50, 200));
+  }
+  getDiagIncident(id) {
+    return this.db.prepare('SELECT * FROM diag_incidents WHERE id = ?').get(id) || null;
+  }
+  findActiveDiagIncident(dedupKey, windowMs = 30 * 60_000) {
+    const cutoff = now() - windowMs;
+    return this.db.prepare(`SELECT * FROM diag_incidents
+      WHERE dedup_key = ? AND (resolved_at IS NULL OR updated_at > ?)
+      ORDER BY created_at DESC LIMIT 1`).get(dedupKey, cutoff) || null;
+  }
+  insertDiagIncident({ id, rigId, rigName, scope, dedupKey, triggerSource, severity, title, signalsJson, snapshotJson, status = 'queued' }) {
+    const t = now();
+    const finalId = id || randomId(10);
+    this.db.prepare(`INSERT INTO diag_incidents(
+      id, rig_id, rig_name, scope, dedup_key, trigger_source, severity, title,
+      signals_json, snapshot_json, status, created_at, updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      finalId, rigId, rigName, scope, dedupKey, triggerSource, severity, title,
+      signalsJson, snapshotJson, status, t, t,
+    );
+    return this.getDiagIncident(finalId);
+  }
+  updateDiagIncident(id, patch = {}) {
+    const allowed = ['severity', 'title', 'signals_json', 'snapshot_json', 'status', 'claimed_by', 'claimed_at', 'lease_until', 'attempts', 'last_error', 'resolved_at', 'updated_at'];
+    const sets = [];
+    const vals = [];
+    const data = { ...patch };
+    if (data.updated_at === undefined) data.updated_at = now();
+    for (const [k, v] of Object.entries(data)) {
+      if (!allowed.includes(k)) continue;
+      sets.push(`${k} = ?`);
+      vals.push(v);
+    }
+    if (!sets.length) return 0;
+    vals.push(id);
+    return this.db.prepare(`UPDATE diag_incidents SET ${sets.join(', ')} WHERE id = ?`).run(...vals)?.changes ?? 0;
+  }
+  reclaimExpiredDiagLeases(nowMs = now(), maxAttempts = 3) {
+    const expired = this.db.prepare("SELECT id, attempts FROM diag_incidents WHERE status = 'claimed' AND lease_until IS NOT NULL AND lease_until < ?").all(nowMs);
+    if (!expired.length) return 0;
+    const updQueue = this.db.prepare("UPDATE diag_incidents SET status = 'queued', claimed_by = NULL, claimed_at = NULL, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?");
+    const updFail = this.db.prepare("UPDATE diag_incidents SET status = 'failed', claimed_by = NULL, lease_until = NULL, last_error = ?, updated_at = ? WHERE id = ?");
+    let count = 0;
+    this.tx(() => {
+      for (const row of expired) {
+        if ((row.attempts || 0) >= maxAttempts) {
+          updFail.run('诊断租约多次超时，已标记失败', nowMs, row.id);
+        } else {
+          updQueue.run('诊断节点租约超时，已释放重新排队', nowMs, row.id);
+        }
+        count++;
+      }
+    });
+    return count;
+  }
+  claimNextDiagIncident({ workerId, leaseMs = 180_000, maxAttempts = 3 } = {}) {
+    const t = now();
+    return this.tx(() => {
+      const next = this.db.prepare("SELECT * FROM diag_incidents WHERE status = 'queued' AND attempts < ? ORDER BY created_at ASC LIMIT 1").get(maxAttempts);
+      if (!next) return null;
+      const res = this.db.prepare(`UPDATE diag_incidents
+        SET status = 'claimed', claimed_by = ?, claimed_at = ?, lease_until = ?, attempts = attempts + 1, updated_at = ?
+        WHERE id = ? AND status = 'queued'`).run(workerId, t, t + leaseMs, t, next.id);
+      if ((res?.changes ?? 0) === 0) return null;
+      this.db.prepare("UPDATE diag_workers SET status = 'busy', last_claim_at = ?, last_seen = ?, updated_at = ? WHERE id = ?")
+        .run(t, t, t, workerId);
+      return this.getDiagIncident(next.id);
+    });
+  }
+  requeueDiagIncident(id, extraPatch = {}) {
+    return this.updateDiagIncident(id, {
+      status: 'queued',
+      claimed_by: null,
+      claimed_at: null,
+      lease_until: null,
+      ...extraPatch,
+    });
+  }
+
+  // ── AI 只读诊断：Reports ──
+  insertDiagReport({
+    id, incidentId, workerId, workerName = null, model = null, durationMs = null,
+    affectedSlot, category, confidence, summary, rootCause, evidenceJson, missingDataJson,
+    suggestedAction, actionReason, rawOutput = null,
+  }) {
+    const finalId = id || randomId(10);
+    this.db.prepare(`INSERT INTO diag_reports(
+      id, incident_id, worker_id, worker_name, model, duration_ms,
+      affected_slot, category, confidence, summary, root_cause,
+      evidence_json, missing_data_json, suggested_action, action_reason, raw_output, created_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      finalId, incidentId, workerId, workerName, model, durationMs,
+      affectedSlot, category, confidence, summary, rootCause,
+      evidenceJson, missingDataJson, suggestedAction, actionReason, rawOutput, now(),
+    );
+    return this.getDiagReport(finalId);
+  }
+  listDiagReportsForIncident(incidentId) {
+    return this.db.prepare('SELECT * FROM diag_reports WHERE incident_id = ? ORDER BY created_at DESC').all(incidentId);
+  }
+  getDiagReport(id) {
+    return this.db.prepare('SELECT * FROM diag_reports WHERE id = ?').get(id) || null;
+  }
+  setDiagReportVerdict(id, verdict, note = '') {
+    return this.db.prepare('UPDATE diag_reports SET verdict = ?, verdict_note = ?, verdict_at = ? WHERE id = ?')
+      .run(verdict, note ? String(note).slice(0, 500) : null, now(), id)?.changes ?? 0;
+  }
+  diagMetricsSummary(sinceMs = 0) {
+    const rows = this.db.prepare(`SELECT status, count(*) AS n FROM diag_incidents WHERE created_at >= ? GROUP BY status`).all(sinceMs);
+    const byStatus = { queued: 0, claimed: 0, analyzed: 0, failed: 0 };
+    let totalIncidents = 0;
+    for (const r of rows) {
+      byStatus[r.status] = r.n;
+      totalIncidents += r.n;
+    }
+    const reports = this.db.prepare('SELECT verdict, duration_ms FROM diag_reports WHERE created_at >= ? ORDER BY created_at DESC').all(sinceMs);
+    let accurate = 0; let partial = 0; let wrong = 0; let unjudged = 0;
+    const durations = [];
+    for (const r of reports) {
+      if (r.verdict === 'accurate') accurate++;
+      else if (r.verdict === 'partial') partial++;
+      else if (r.verdict === 'wrong') wrong++;
+      else unjudged++;
+      if (Number.isFinite(r.duration_ms) && r.duration_ms > 0) durations.push(r.duration_ms);
+    }
+    durations.sort((a, b) => a - b);
+    const avgDurationMs = durations.length ? Math.round(durations.reduce((a, b) => a + b, 0) / durations.length) : null;
+    const p95DurationMs = durations.length ? durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.95))] : null;
+    const judged = accurate + partial + wrong;
+    return {
+      totalIncidents,
+      byStatus,
+      totalReports: reports.length,
+      verdicts: { accurate, partial, wrong, unjudged, judged },
+      accuracyPct: judged ? Math.round(((accurate + partial * 0.5) / judged) * 100) : null,
+      wrongPct: judged ? Math.round((wrong / judged) * 100) : null,
+      avgDurationMs,
+      p95DurationMs,
+    };
   }
 
   close() {

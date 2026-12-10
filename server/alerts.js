@@ -6,15 +6,19 @@ const CHECK_MS = 15_000;
 const COOLDOWN_MS = 5 * 60_000;
 
 export class AlertEngine {
-  constructor(db, bus, collector, log) {
+  constructor(db, bus, collector, log, opts = {}) {
     this.db = db;
     this.bus = bus;
     this.collector = collector;
     this.log = log;
+    this.onAlert = typeof opts?.onAlert === 'function' ? opts.onAlert : null;
     this.states = new Map(); // ruleId|key -> { value, since, firedAlertIds: [] }
+    this.secHistory = new Map(); // rigId -> number[]
     this.lastPush = new Map();
     this.timer = null;
   }
+
+  setOnAlert(fn) { this.onAlert = typeof fn === 'function' ? fn : null; }
 
   start() {
     this.timer = setInterval(() => this.check(), CHECK_MS);
@@ -34,7 +38,10 @@ export class AlertEngine {
     if (rule.target === 'fleet') return true;
     if (rule.target.startsWith('rig:')) return rule.target.slice(4) === rig.id;
     if (rule.target.startsWith('group:')) return rule.target.slice(6) === rig.group_name;
-    if (rule.target.startsWith('coin:')) return rule.target.slice(5) === rig.coin;
+    if (rule.target.startsWith('coin:')) {
+      const c = rule.target.slice(5);
+      return c === rig.coin || c === rig.secondary_coin;
+    }
     return true;
   }
 
@@ -51,12 +58,37 @@ export class AlertEngine {
     if (baseline && baseline > 0 && recentAvg !== null) dropPct = Math.max(0, (1 - recentAvg / baseline) * 100);
     const total = (rig.accepted || 0) + (rig.rejected || 0);
     const rejectPct = total > 0 ? ((rig.rejected || 0) / total) * 100 : 0;
+
+    // 副矿工（双挖）：仅在配置了副飞行表且矿机在线时计算降幅与停机
+    let secDropPct = 0;
+    const secConfigured = !!rig.secondary_flight_sheet_id;
+    const secHash = num(rig.secondary_hashrate) ?? 0;
+    if (secConfigured && rig.online) {
+      const sh = this.secHistory.get(rig.id) || [];
+      sh.push(secHash);
+      if (sh.length > 240) sh.splice(0, sh.length - 240);
+      this.secHistory.set(rig.id, sh);
+      const sRecent = sh.slice(-12);
+      const sBaseArr = sh.slice(0, -12).filter((v) => v > 0);
+      if (sRecent.length >= 4 && sBaseArr.length >= 4) {
+        const sRecentAvg = sRecent.reduce((a, b) => a + b, 0) / sRecent.length;
+        const sBaseAvg = sBaseArr.reduce((a, b) => a + b, 0) / sBaseArr.length;
+        if (sBaseAvg > 0) secDropPct = Math.max(0, (1 - sRecentAvg / sBaseAvg) * 100);
+      }
+    }
+    const secDown = secConfigured && rig.online
+      ? (rig.secondary_miner_state === 'running' || rig.secondary_miner_state === 'starting' ? 0 : 1)
+      : 0;
+
     return {
       offline: offlineSec,
       temp: num(rig.temp_max) ?? 0,
       hashrate,
       hashrate_drop: dropPct,
       miner_down: rig.miner_state === 'running' ? 0 : (rig.miner_state === 'starting' ? 0 : 1),
+      secondary_hashrate_drop: secDropPct,
+      secondary_miner_down: secDown,
+      watchdog_restarts: num(rig.watchdog_restarts) ?? 0,
       power: num(rig.power_w) ?? 0,
       rejected: rejectPct,
     };
@@ -86,13 +118,14 @@ export class AlertEngine {
           if (shouldFire) {
             st.firing = true;
             const msg = this.formatMessage(rule, rig, value);
-            const severity = rule.metric === 'offline' || rule.metric === 'miner_down' ? 'critical' : 'warning';
+            const severity = rule.metric === 'offline' || rule.metric === 'miner_down' || rule.metric === 'secondary_miner_down' ? 'critical' : 'warning';
             const alertId = this.db.addAlert({
               ruleId: rule.id, rigId: rig.id, rigName: rig.name, metric: rule.metric,
               severity, message: msg, value,
             });
             this.db.addEvent({ level: 'warn', category: 'alert', rigId: rig.id, rigName: rig.name, message: msg });
             this.bus.broadcast({ type: 'alert', alert: { id: alertId, ruleId: rule.id, rigId: rig.id, rigName: rig.name, message: msg, severity, metric: rule.metric, value, ts: now() } });
+            try { this.onAlert?.({ rig, rule, value, severity, message: msg, alertId }); } catch { /* ignore */ }
             this.notify(channels, msg, { rule, rig, value, severity, alertId });
           }
         } else if (st.firing) {
@@ -121,6 +154,9 @@ export class AlertEngine {
       case 'temp': return `矿机 ${rig.name} 温度过高：${v}°C（阈值 ${rule.threshold}°C）`;
       case 'hashrate_drop': return `矿机 ${rig.name} 算力下降 ${Math.round(value)}%（阈值 ${rule.threshold}%）`;
       case 'miner_down': return `矿机 ${rig.name} 矿工未运行（状态 ${rig.miner_state || 'unknown'}）`;
+      case 'secondary_hashrate_drop': return `矿机 ${rig.name} 副矿工算力下降 ${Math.round(value)}%（阈值 ${rule.threshold}%）`;
+      case 'secondary_miner_down': return `矿机 ${rig.name} 副矿工未运行（状态 ${rig.secondary_miner_state || 'unknown'}）`;
+      case 'watchdog_restarts': return `矿机 ${rig.name} 看门狗重启次数 ${Math.round(value)}（阈值 ${rule.threshold}）`;
       case 'power': return `矿机 ${rig.name} 功耗 ${v}W（阈值 ${rule.threshold}W）`;
       case 'rejected': return `矿机 ${rig.name} 拒绝率 ${Math.round(value * 10) / 10}%（阈值 ${rule.threshold}%）`;
       default: return `矿机 ${rig.name} 触发规则 ${rule.name}：${v}`;

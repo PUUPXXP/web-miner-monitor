@@ -94,6 +94,14 @@ export function registerRigRoutes(router, { db, bus, collector, S, coins, safeJs
         patch.base_power_w = round(bw, 1);
       }
     }
+    if (body.maxTempC !== undefined) {
+      if (body.maxTempC === null || body.maxTempC === '') patch.max_temp_c = null;
+      else {
+        const mt = num(body.maxTempC);
+        if (mt === null || mt < 40 || mt > 110) return sendError(res, 400, '温度上限保护应为 40~110 °C');
+        patch.max_temp_c = round(mt, 1);
+      }
+    }
     if (body.flightSheetId !== undefined) {
       if (body.flightSheetId && !db.getFlightSheet(body.flightSheetId)) return sendError(res, 400, '飞行表不存在');
       patch.flight_sheet_id = body.flightSheetId || null;
@@ -136,7 +144,7 @@ export function registerRigRoutes(router, { db, bus, collector, S, coins, safeJs
   router.delete('/api/rigs/:id', async (req, res) => {
     const rig = db.rigById(req.params.id);
     if (!rig) return sendError(res, 404, '矿机不存在');
-    collector.sendTo(rig.id, { type: 'bye' });
+    collector.forgetRig(rig.id);
     db.deleteRig(rig.id);
     db.addEvent({ level: 'warn', category: 'rig', rigName: rig.name, message: '删除矿机' });
     bus.broadcast({ type: 'rig.removed', rigId: rig.id });
@@ -246,7 +254,7 @@ export function registerRigRoutes(router, { db, bus, collector, S, coins, safeJs
     }));
     for (const id of notify) {
       if (action === 'delete') {
-        collector.sendTo(id,{type:'bye'});
+        collector.forgetRig(id);
         bus.broadcast({type:'rig.removed',rigId:id});
       } else collector.pushConfig(id);
     }

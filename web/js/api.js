@@ -110,4 +110,19 @@ export const api = {
   updates: () => request('GET', '/api/updates'),
   pushUpdate: (data) => submitBatch('/api/updates/push', data),
   deleteUpdate: (kind, id, version, platform) => request('DELETE', `/api/updates/${kind}/${encodeURIComponent(id)}/${encodeURIComponent(version)}?platform=${encodeURIComponent(platform)}`),
+
+  // AI 只读诊断
+  diagOverview: (params = {}) => {
+    const q = new URLSearchParams(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
+    return request('GET', `/api/diag/overview?${q}`);
+  },
+  diagIncident: (id) => request('GET', `/api/diag/incidents/${id}`),
+  diagTrigger: (data) => request('POST', '/api/diag/incidents/trigger', data),
+  diagNetworkAudit: () => request('POST', '/api/diag/network-audit', {}),
+  diagReplay: (id) => request('POST', `/api/diag/incidents/${id}/replay`, {}),
+  diagVerdict: (id, data) => request('POST', `/api/diag/reports/${id}/verdict`, data),
+  diagCreateWorker: (data) => request('POST', '/api/diag/workers', data),
+  diagUpdateWorker: (id, data) => request('PATCH', `/api/diag/workers/${id}`, data),
+  diagDeleteWorker: (id) => request('DELETE', `/api/diag/workers/${id}`),
+  diagRotateWorkerToken: (id) => request('POST', `/api/diag/workers/${id}/rotate-token`, {}),
 };

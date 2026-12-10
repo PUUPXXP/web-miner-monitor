@@ -10,12 +10,17 @@ const METRIC_LABEL = {
   temp: '最高温度',
   hashrate_drop: '算力下降',
   miner_down: '矿工未运行',
+  secondary_hashrate_drop: '副矿工算力下降',
+  secondary_miner_down: '副矿工未运行',
+  watchdog_restarts: '看门狗重启数',
   power: '功耗',
   rejected: '拒绝率',
 };
 
 export function AlertsPage(root) {
   let data = null;
+  let lastAlertsRef = null;
+  let lastRigsSig = '';
   const el = h('div');
   root.appendChild(el);
 
@@ -26,6 +31,8 @@ export function AlertsPage(root) {
 
   function render() {
     if (!data) return;
+    lastAlertsRef = store.get().alerts;
+    lastRigsSig = store.get().rigs.map((r) => `${r.id}:${r.name}`).join('\0');
     clear(el);
     el.appendChild(pageHeader('告警', '规则会在条件持续满足后触发，并在恢复后自动关闭', [
       h('button', { class: 'btn btn-primary', onclick: () => editRule(null) }, '＋ 新建规则'),
@@ -187,7 +194,14 @@ export function AlertsPage(root) {
     clear(el);
     el.appendChild(h('div', { class: 'empty' }, h('p', {}, `加载失败：${e.message}`)));
   });
-  const unsub = store.subscribe(() => render());
+  const unsub = store.subscribe(() => {
+    const s = store.get();
+    const rigsSig = s.rigs.map((r) => `${r.id}:${r.name}`).join('\0');
+    if (s.alerts === lastAlertsRef && rigsSig === lastRigsSig) return;
+    const ae = document.activeElement;
+    if (ae && el.contains(ae) && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return;
+    render();
+  });
   return () => unsub();
 }
 
