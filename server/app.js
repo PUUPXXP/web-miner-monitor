@@ -14,6 +14,7 @@ import { History } from './history.js';
 import { AlertEngine } from './alerts.js';
 import { DiagnosticsService } from './diagnostics.js';
 import { NetworkStats } from './network.js';
+import { createSshTunnels } from './sshTunnel.js';
 import { createApi } from './api.js';
 import { serveStatic, sendJson, sendError } from './http.js';
 import { now } from '../shared/util.js';
@@ -131,7 +132,8 @@ function seedDefaults() {
 }
 seedDefaults();
 
-const api = createApi({ db, bus, collector, alerts, diagnostics, history, network, auth, log, settingsDefaults: { agentAutoRegister: cfg.agentAutoRegister, publicUrl: cfg.publicUrl }, appRoot: ROOT, dataDir: cfg.dataDir, startedAt });
+const sshTunnels = createSshTunnels();
+const api = createApi({ sshTunnels, db, bus, collector, alerts, diagnostics, history, network, auth, log, settingsDefaults: { agentAutoRegister: cfg.agentAutoRegister, publicUrl: cfg.publicUrl }, appRoot: ROOT, dataDir: cfg.dataDir, startedAt });
 
 // ───────── HTTP 服务 ─────────
 const inFlight = new Set();
@@ -183,10 +185,11 @@ const server = http.createServer((req, res) => {
 bus.attach(server, { path: '/ws', sessionFor: (req) => auth.wsSession(req) });
 // WebSocket：采集端
 collector.attach(server, auth);
+sshTunnels.attach(server, auth);
 
 server.on('upgrade', (req, socket) => {
   const url = new URL(req.url, 'http://x');
-  if (url.pathname !== '/ws' && url.pathname !== '/agent/ws') {
+  if (url.pathname !== '/ws' && url.pathname !== '/agent/ws' && url.pathname !== '/agent/ssh') {
     socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
     socket.destroy();
   }
@@ -276,6 +279,7 @@ async function shutdown(signal) {
   const drained = new Promise((resolve) => server.close(resolve));
   bus.close();
   collector.close();
+  sshTunnels.close();
   const deadline = setTimeout(() => {
     log.error('停止超时，仍有连接或任务未结束');
     process.exit(1);

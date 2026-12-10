@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { maintainSshTunnel } from './sshTunnel.js';
 // 矿机采集端：Windows / Linux 通用。采集 GPU/矿工状态并上报；执行远程命令；看门狗。
 // Linux（MinerOS）下由 systemd 启动，配置在 /etc/mineros/agent.json。
 // 使用方法见 docs/采集端使用说明.md 或运行 node agent/agent.js --check
@@ -1382,6 +1383,10 @@ async function checkMode() {
     await stopAllMiners();
     setTimeout(() => process.exit(process.exitCode || 0), 200);
     return;
+  }
+  if (config.sshTunnel === true) {
+    maintainSshTunnel(config.sshTunnelUrl || config.serverUrl, () => state.token, logger)
+      .catch(error => logger.warn(`SSH 通道异常：${error.message}`));
   }
   await mainLoop();
 })();

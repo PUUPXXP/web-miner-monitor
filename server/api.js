@@ -150,7 +150,7 @@ export function createApi(ctx) {
   };
 
 
-  registerSshRoutes(router, db);
+  registerSshRoutes(router, db, ctx.sshTunnels);
   registerRigRoutes(router, { db, bus, collector, S, coins, safeJson, contentDisposition, safeFilename, publicBase });
 
   // ───────── 飞行表 / 钱包 ─────────

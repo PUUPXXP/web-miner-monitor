@@ -14,6 +14,7 @@ export function UpdatesPage(root) {
   let data = null;
   let tab = 'packages';
   let uploading = false;
+  let upgradingFleet = false;
 
   async function load() {
     data = await api.updates();
@@ -189,6 +190,12 @@ export function UpdatesPage(root) {
   function rigsView() {
     const rigs = data.status?.rigs || [];
     const latestAgent = data.agentVersion;
+    const candidates = rigs.filter(r => r.agent && cmp(r.agent, latestAgent) < 0);
+    const upgradeAll = h('button', {
+      class: 'btn btn-primary btn-sm',
+      disabled: upgradingFleet || !candidates.length,
+      onclick: () => pushFleetAgentUpgrade(candidates, latestAgent),
+    }, '一键升级所有矿机');
     const card = h('div', { class: 'card pad-0' });
     card.appendChild(h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, h('th', {}, '矿机'), h('th', {}, '系统'), h('th', {}, '采集端'), h('th', {}, '挖矿程序'), h('th', {}, '状态'), h('th', {}, ''))),
@@ -216,7 +223,39 @@ export function UpdatesPage(root) {
         );
       })),
     ));
-    return card;
+    return h('div', {},
+      h('div', { class: 'btn-row mb-14' }, upgradeAll,
+        h('span', { class: 'dim' }, `${candidates.length} 台采集端可升级至 v${latestAgent}`)),
+      card,
+    );
+  }
+
+  async function pushFleetAgentUpgrade(candidates, version) {
+    if (upgradingFleet) return;
+    upgradingFleet = true;
+    render();
+    try {
+      const targets = [...candidates].sort((a, b) => Number(b.online) - Number(a.online));
+      const offline = targets.filter(r => !r.online).length;
+      const ok = await confirmDialog({
+        title: '一键升级所有矿机',
+        message: `将 ${targets.length} 台旧版采集端升级到 v${version}。每批 3 台，前一批健康运行 60 秒后继续${offline ? `。其中 ${offline} 台离线，排在在线设备之后` : ''}。`,
+        okText: '开始分批升级',
+      });
+      if (!ok) return;
+      const result = await api.pushUpdate({
+        kind: 'agent', targetId: 'agent', version: `builtin-${version}`,
+        rigIds: targets.map(r => r.id), batchSize: 3, observeSec: 60,
+      });
+      toast(`已创建 ${result.queued} 台采集端升级任务${result.skipped?.length ? `，跳过 ${result.skipped.length} 台` : ''}`, 'ok');
+      tab = 'jobs';
+      await load();
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      upgradingFleet = false;
+      render();
+    }
   }
 
   async function pushTo(ids, kind, targetId, version) {

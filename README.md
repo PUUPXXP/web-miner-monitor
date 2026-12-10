@@ -377,3 +377,11 @@ curl -b cookies.txt -H 'Content-Type: application/json' \
 ```
 
 每次批量请求可提交 1 至 8 个 ID。页面自动分批，其他项目可按同样大小分批提交。中控进程最多同时建立 8 个连接，连接超时 6 秒，单条命令最多等待 20 秒，标准输出和标准错误分别限 32 KiB。状态包括 `ok`、`failed`、`timeout`、`output_limit`、`client_missing` 和 `missing`。退出码来自 SSH 客户端，无法取得时为 null。单机 ID 不存在返回 HTTP 404，批量结果中的 missing 只影响该项。请求格式错误返回 400，会话失效返回 401，非管理员返回 403，并发已满返回 429。命令结果以各项 status 为准。超时或请求中断时，远端命令可能已经执行，有副作用的命令请先核实结果再重试。
+
+#### 跨内网矿机
+
+升级中控和采集端后，在矿机的采集端 JSON 配置中设置 `"sshTunnel": true`。中控地址需要支持 HTTPS 和 `/agent/ssh` 的 WebSocket 升级。可以用 `"sshTunnelUrl": "https://中控域名:端口"` 单独指定反向通道地址。重启采集端服务后，采集端会自动连接和重连，连接只转发到矿机的 `127.0.0.1:22`。
+
+启动矿机上的 SSH 服务并启用开机启动，将中控登录公钥配置给矿机的 SSH 用户。中控 OpenSSH 配置中的 `Host miner-<矿机ID>` 仍需设置 `User` 和 `IdentityFile`。通过可信渠道核验矿机的 SSH 主机公钥，并以 `miner-<矿机ID>` 为主机名登记到中控服务账号的 `known_hosts`。每台机器的密钥与矿机 ID 独立绑定。
+
+在 SSH 页面刷新通道状态。通道已连接后，用 `hostname` 验证 SSH 登录及目标身份。外部项目也可通过管理员会话调用 `GET /api/ssh/status` 查询反向通道，执行接口保持一致。

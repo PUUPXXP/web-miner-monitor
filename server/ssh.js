@@ -4,9 +4,12 @@ import { readBody, sendError, sendJson } from './http.js';
 const batchSize = 8;
 let activeWorkers = 0;
 
-function execute(id, command) {
+function execute(id, command, tunnel) {
   const options = ['-nT', '-oBatchMode=yes', '-oStrictHostKeyChecking=yes',
     '-oClearAllForwardings=yes', '-oForwardAgent=no', '-oConnectTimeout=6'];
+  if (tunnel) options.push('-oHostName=127.0.0.1', '-p', String(tunnel.port),
+    '-oHostKeyAlias=miner-' + id, '-oCheckHostIP=no', '-oProxyCommand=none',
+    '-oProxyJump=none', '-oControlPath=none');
   if (process.env.MM_SSH_CONFIG) options.push('-F', process.env.MM_SSH_CONFIG);
   return new Promise(resolve => {
     execFile('ssh', [...options, '--', 'miner-' + id, command], {
@@ -23,7 +26,7 @@ function execute(id, command) {
   });
 }
 
-export function registerSshRoutes(router, db) {
+export function registerSshRoutes(router, db, tunnels) {
   async function handle(req, res, single) {
     if (req.user?.role !== 'admin') return sendError(res, 403, '需要管理员权限');
     const body = await readBody(req, 32768);
@@ -51,7 +54,15 @@ export function registerSshRoutes(router, db) {
             continue;
           }
           db.addEvent({ category: 'ssh', rigId: id, rigName: rig.name, message: '管理员通过 SSH 执行命令' });
-          results[index] = await execute(id, command);
+          let tunnel;
+          try {
+            tunnel = await tunnels?.open(id);
+            results[index] = await execute(id, command, tunnel);
+          } catch {
+            results[index] = { id, status: 'failed', exitCode: null, stdout: '', stderr: '无法打开矿机 SSH 通道' };
+          } finally {
+            tunnel?.close();
+          }
         }
       }
       await Promise.all(Array.from({ length: workers }, work));
@@ -60,6 +71,10 @@ export function registerSshRoutes(router, db) {
       activeWorkers -= workers;
     }
   }
+  router.get('/api/ssh/status', (req, res) => {
+    if (req.user?.role !== 'admin') return sendError(res, 403, '需要管理员权限');
+    sendJson(res, 200, { rigs: db.listRigs().map(({ id }) => ({ id, tunnelConnected: tunnels?.ready(id) ?? false })) });
+  });
   router.post('/api/rigs/:id/ssh', (req, res) => handle(req, res, true));
   router.post('/api/fleet/ssh', (req, res) => handle(req, res, false));
 }

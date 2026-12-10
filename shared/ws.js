@@ -63,6 +63,17 @@ export class WsConnection extends EventEmitter {
     }
   }
 
+  sendBinary(payload) {
+    if (!this.open) return false;
+    try {
+      this.socket.write(encodeFrame(OP.BINARY, payload));
+      return true;
+    } catch {
+      this._destroy();
+      return false;
+    }
+  }
+
   close(code = 1000, reason = '') {
     if (!this.open) return;
     this._closeCode = code;

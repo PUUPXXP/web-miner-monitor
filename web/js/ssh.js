@@ -18,40 +18,57 @@ export function sshDialog(rigs) {
 
 function sshPanel(rigs, single = false) {
   let choices = [];
+  const statusById = new Map();
   const targets = h('div', { style: { maxHeight: '180px', overflow: 'auto' } });
 
   function updateTargets(next) {
     if (next.length === choices.length && choices.every(({ rig }, i) =>
       rig.id === next[i].id && rig.name === next[i].name) && targets.hasChildNodes()) return;
     const selected = new Set(choices.filter(c => c.input.checked).map(c => c.rig.id));
-    choices = next.map(rig => ({ rig, input: h('input', { type: 'checkbox', checked: single || selected.has(rig.id) }) }));
+    choices = next.map(rig => ({
+      rig, input: h('input', { type: 'checkbox', checked: single || selected.has(rig.id) }),
+      status: h('span', { class: 'dim' }, statusById.get(rig.id) || ''),
+    }));
     targets.replaceChildren();
     if (!choices.length) {
       targets.textContent = '暂无矿机';
       return;
     }
-    if (single) return;
+    if (single) { targets.append(choices[0].status); return; }
     const all = h('input', { type: 'checkbox', onchange: () => {
       for (const { input } of choices) input.checked = all.checked;
     } });
     all.checked = choices.every(c => c.input.checked);
     all.indeterminate = !all.checked && choices.some(c => c.input.checked);
     targets.append(h('label', {}, all, ' 全选'));
-    for (const { rig, input } of choices) {
+    for (const { rig, input, status } of choices) {
       input.onchange = () => {
         all.checked = choices.every(c => c.input.checked);
         all.indeterminate = !all.checked && choices.some(c => c.input.checked);
       };
-      targets.append(h('div', {}, h('label', {}, input, ' ' + rig.name)));
+      targets.append(h('div', {}, h('label', {}, input, ' ' + rig.name, status)));
     }
   }
   const command = h('textarea', { class: 'input mono', rows: 3, placeholder: '输入远端命令，例如 hostname' });
   const output = h('pre', { class: 'logview', style: { whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' } });
   const button = h('button', { class: 'btn btn-primary', onclick: run }, '执行');
   let closed = false;
+  async function refreshStatus() {
+    try {
+      const report = await api.get('/api/ssh/status');
+      for (const { id, tunnelConnected } of report.rigs) {
+        statusById.set(id, tunnelConnected ? ' · 反向通道已连接' : ' · 反向通道未连接');
+      }
+      for (const { rig, status } of choices) status.textContent = statusById.get(rig.id) || '';
+    } catch {
+      for (const { status } of choices) status.textContent = ' · 无法读取通道状态';
+    }
+  }
   updateTargets(rigs);
+  refreshStatus();
   const body = h('div', { class: 'flex-col', style: { gap: '12px' } },
-    targets, h('label', {}, 'SSH 命令', command), h('div', {}, button), output);
+    targets, h('div', {}, h('button', { class: 'btn btn-sm', onclick: refreshStatus }, '刷新通道状态')),
+    h('label', {}, 'SSH 命令', command), h('div', {}, button), output);
   return { body, updateTargets, close: () => { closed = true; } };
 
   async function run() {
