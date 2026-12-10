@@ -19,6 +19,8 @@ const STATUS_BADGE = {
   claimed: ['分析中', 'badge-info'],
   analyzed: ['已完成', 'badge-ok'],
   failed: ['失败', 'badge-danger'],
+  skipped: ['已恢复，跳过诊断', 'badge-muted'],
+  summary: ['规则巡检摘要', 'badge-ok'],
 };
 
 const CATEGORY_LABEL = {
@@ -175,7 +177,7 @@ export function DiagnosticsPage(root) {
       style: { width: 'auto' },
       onchange: (e) => { filterStatus = e.target.value; load(); },
     },
-      ...[['', '全部状态'], ['queued', '待分析'], ['claimed', '分析中'], ['analyzed', '已完成'], ['failed', '失败']].map(([v, l]) =>
+      ...[['', '全部状态'], ['queued', '待分析'], ['claimed', '分析中'], ['analyzed', '已完成'], ['failed', '失败'], ['skipped', '已恢复，跳过诊断'], ['summary', '规则巡检摘要']].map(([v, l]) =>
         h('option', { value: v, selected: v === filterStatus }, l)),
     );
     const rigFilter = h('select', {
@@ -382,6 +384,7 @@ export function DiagnosticsPage(root) {
           ),
           // 人工标注区
           renderVerdictBar(latest, async () => {
+            close();
             await openIncidentModal(incidentId);
             await load();
           }),
@@ -413,7 +416,7 @@ export function DiagnosticsPage(root) {
               await load();
             },
           }, '用原快照重放诊断'),
-          h('button', { class: 'btn btn-primary', onclick: close }, '关闭'),
+          h('button', { class: 'btn btn-primary', onclick: () => close() }, '关闭'),
         ),
       });
     } catch (e) {

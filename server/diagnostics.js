@@ -5,6 +5,8 @@ const TICK_SAMPLE_WINDOW_MS = 60 * 60_000;
 const DEDUP_WINDOW_MS = 30 * 60_000;
 const REANALYZE_COOLDOWN_MS = 15 * 60_000;
 const RESOLVE_GRACE_MS = 3 * 60_000;
+const FLAP_RECOVERY_MS = 20 * 60_000;
+const NETWORK_PROBE_MAX_AGE_MS = 10 * 60_000;
 const WORKER_ONLINE_MS = 90_000;
 const PRIMARY_GRACE_MS = 45_000;
 const DEFAULT_LEASE_MS = 180_000;
@@ -195,6 +197,7 @@ export class DiagnosticsService {
   tick() {
     const t = this.now();
     this.db.reclaimExpiredDiagLeases(t, 3);
+    this.db.skipRecoveredDiagIncidents(t);
     for (const w of this.db.listDiagWorkers()) {
       if (!w.enabled) continue;
       if ((w.status === 'online' || w.status === 'busy') && (!w.last_seen || t - w.last_seen > WORKER_ONLINE_MS)) {
@@ -220,7 +223,7 @@ export class DiagnosticsService {
           const res = this._ingestSignals(rig, scope, list, 'probe', t);
           if (res) createdOrUpdated.push(res);
         } else {
-          this._maybeResolve(dedupKey, t);
+          this._maybeResolve(dedupKey, rig.online, t);
         }
       }
     }
@@ -517,13 +520,21 @@ export class DiagnosticsService {
     return out;
   }
 
-  _maybeResolve(dedupKey, t) {
+  _maybeResolve(dedupKey, online, t) {
     const active = this.db.findActiveDiagIncident(dedupKey, DEDUP_WINDOW_MS);
     if (!active || active.resolved_at) return;
+    if (active.scope === 'host' && !online) {
+      this.healthySince.delete(dedupKey);
+      return;
+    }
+    const signals = JSON.parse(active.signals_json);
+    const recoveryMs = signals.some(s => s.type === 'offline_flapping') ? FLAP_RECOVERY_MS : RESOLVE_GRACE_MS;
     const since = this.healthySince.get(dedupKey) || t;
     if (!this.healthySince.has(dedupKey)) this.healthySince.set(dedupKey, since);
-    if (t - since >= RESOLVE_GRACE_MS) {
-      this.db.updateDiagIncident(active.id, { resolved_at: t, updated_at: t });
+    if (t - since >= recoveryMs) {
+      const skip = active.status === 'queued' && ['probe', 'alert'].includes(active.trigger_source);
+      this.db.updateDiagIncident(active.id, { resolved_at: t, updated_at: t, ...(skip ? { status: 'skipped', last_error: null } : {}) });
+      this._notify('diag.updated', { incidentId: active.id, status: skip ? 'skipped' : active.status });
       this.healthySince.delete(dedupKey);
     }
   }
@@ -539,7 +550,7 @@ export class DiagnosticsService {
       const existingTypes = new Set(existingSignals.map((x) => x.type));
       const hasNewType = signals.some((s) => !existingTypes.has(s.type));
       const escalated = active.severity !== 'critical' && maxSev === 'critical';
-      const mergedSignals = [...existingSignals, ...signals].slice(-20);
+      const mergedSignals = [...new Map([...existingSignals, ...signals].map(s => [s.type, s])).values()].slice(-20);
       const lastEmitted = this.lastEmitAt.get(dedupKey) || active.updated_at || active.created_at;
       const shouldRequeue = active.status !== 'claimed' && (escalated || (hasNewType && t - lastEmitted >= REANALYZE_COOLDOWN_MS));
 
@@ -550,6 +561,7 @@ export class DiagnosticsService {
       };
       if (shouldRequeue) {
         patch.status = 'queued';
+        if (active.status !== 'queued') patch.attempts = 0;
         patch.claimed_by = null;
         patch.claimed_at = null;
         patch.lease_until = null;
@@ -721,9 +733,6 @@ export class DiagnosticsService {
   /** 定时或手动执行全网网络与矿池丢包巡检（生成一条 scope='network' 的脱敏汇总快照入队） */
   runNetworkAudit({ manual = false } = {}) {
     const t = this.now();
-    // 若上一条全网网络巡检仍在排队/分析中且未手动强制，不重复排队
-    const active = this.db.db.prepare("SELECT * FROM diag_incidents WHERE scope = 'network' AND status IN ('queued','claimed') ORDER BY created_at DESC LIMIT 1").get();
-    if (active) return active;
 
     const rigs = this.db.listRigs().filter((r) => r.enabled && !r.maintenance);
     const exitIpMap = new Map();
@@ -748,11 +757,13 @@ export class DiagnosticsService {
     let maxPingLoss = 0;
     let lossyCount = 0;
     const exitSummary = {};
+    const affectedByExit = new Map();
 
     for (const rig of rigs) {
       if (rig.online) onlineCount++;
       const live = this.collector?.live?.get(rig.id) || null;
-      const nh = live?.networkHealth || null;
+      const lastProbe = live?.networkHealth;
+      const nh = rig.online && lastProbe?.probedAt && t - lastProbe.probedAt <= NETWORK_PROBE_MAX_AGE_MS ? lastProbe : null;
       const win = this.windows.get(rig.id) || [];
       const firstWin = win[0];
       const lastWin = win[win.length - 1];
@@ -777,6 +788,9 @@ export class DiagnosticsService {
       es.rigs++;
       if (rig.online) es.online++;
       es.disconnects1h += disconnects1h;
+      if (exitGroup !== 'unknown' && (!rig.online || disconnects1h >= 3 || worstTcp >= 10 || worstPing >= 10)) {
+        affectedByExit.set(exitGroup, (affectedByExit.get(exitGroup) || 0) + 1);
+      }
       es.maxTcpLossPct = Math.max(es.maxTcpLossPct, worstTcp);
       es.maxPingLossPct = Math.max(es.maxPingLossPct, worstPing);
 
@@ -816,7 +830,10 @@ export class DiagnosticsService {
     }
 
     const worstOverall = Math.max(maxTcpLoss, maxPingLoss);
-    const severity = worstOverall >= 25 || (rigs.length > 0 && onlineCount < rigs.length * 0.7) ? 'critical' : 'warning';
+    const critical = worstOverall >= 25 || (rigs.length > 0 && onlineCount < rigs.length * 0.7);
+    const abnormal = critical || [...affectedByExit.values()].some(count => count >= 2);
+    const severity = critical ? 'critical' : 'warning';
+    const needsAi = manual || abnormal;
     const title = `${manual ? '手动' : '每小时'}全网网络巡检：${onlineCount}/${rigs.length} 台在线 · ${probedCount} 台已上报丢包（最高 ${worstOverall}%）`;
 
     const signals = [{
@@ -844,23 +861,32 @@ export class DiagnosticsService {
       signals,
     });
 
-    // 关闭之前同 key 活跃状态，保留历史记录并新建本次巡检事件
-    this.db.db.prepare("UPDATE diag_incidents SET resolved_at = COALESCE(resolved_at, ?) WHERE dedup_key = '__fleet__:network' AND resolved_at IS NULL").run(t);
-    const created = this.db.insertDiagIncident({
-      rigId: '__fleet__',
-      rigName: '全网网络巡检',
-      scope: 'network',
-      dedupKey: '__fleet__:network',
-      triggerSource: manual ? 'manual' : 'schedule',
-      severity,
-      title: sanitizeText(title).slice(0, 200),
-      signalsJson: JSON.stringify(signals),
-      snapshotJson: JSON.stringify(snapshot),
-      status: 'queued',
+    const created = this.db.tx(() => {
+      if (!manual) {
+        this.db.setSetting('lastNetworkAuditAt', t);
+        const pending = this.db.db.prepare(`SELECT * FROM diag_incidents
+          WHERE trigger_source = 'schedule' AND scope = 'network' AND resolved_at IS NULL
+            AND status IN ('queued', 'claimed') ORDER BY created_at DESC LIMIT 1`).get();
+        if (needsAi && pending) return pending;
+        this.db.db.prepare(`UPDATE diag_incidents
+          SET resolved_at = ?, updated_at = ?, status = CASE WHEN status = 'queued' THEN 'skipped' ELSE status END
+          WHERE trigger_source = 'schedule' AND scope = 'network' AND resolved_at IS NULL`).run(t, t);
+      }
+      return this.db.insertDiagIncident({
+        rigId: '__fleet__',
+        rigName: '全网网络巡检',
+        scope: 'network',
+        dedupKey: '__fleet__:network',
+        triggerSource: manual ? 'manual' : 'schedule',
+        severity,
+        title: sanitizeText(title).slice(0, 200),
+        signalsJson: JSON.stringify(signals),
+        snapshotJson: JSON.stringify(snapshot),
+        status: needsAi ? 'queued' : 'summary',
+      });
     });
-    this.lastNetworkAuditAt = t;
-    this.db.setSetting('lastNetworkAuditAt', t);
-    this._notify('diag.updated', { incidentId: created.id, status: 'queued', scope: 'network' });
+    if (!manual) this.lastNetworkAuditAt = t;
+    this._notify('diag.updated', { incidentId: created.id, status: created.status, scope: 'network' });
     return created;
   }
 
@@ -918,7 +944,8 @@ export class DiagnosticsService {
   claimForWorker(worker) {
     const t = this.now();
     this.db.reclaimExpiredDiagLeases(t, 3);
-    const next = this.db.db.prepare("SELECT * FROM diag_incidents WHERE status = 'queued' AND attempts < 3 ORDER BY created_at ASC LIMIT 1").get();
+    this.db.skipRecoveredDiagIncidents(t);
+    const next = this.db.nextDiagIncident();
     if (!next) return { task: null, reason: 'empty' };
 
     // 若存在启用的、更高优先级且近期在线的节点，留出宽限期给主节点优先领取
@@ -929,7 +956,7 @@ export class DiagnosticsService {
       w.last_seen &&
       t - w.last_seen <= WORKER_ONLINE_MS
     ));
-    const ageMs = t - (next.updated_at || next.created_at);
+    const ageMs = t - next.created_at;
     if (higherOnline && ageMs < PRIMARY_GRACE_MS) {
       return { task: null, reason: 'primary_active' };
     }

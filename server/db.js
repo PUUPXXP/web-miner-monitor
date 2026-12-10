@@ -816,7 +816,7 @@ export class DB {
     return this.getDiagIncident(finalId);
   }
   updateDiagIncident(id, patch = {}) {
-    const allowed = ['severity', 'title', 'signals_json', 'snapshot_json', 'status', 'claimed_by', 'claimed_at', 'lease_until', 'attempts', 'last_error', 'resolved_at', 'updated_at'];
+    const allowed = ['severity', 'title', 'trigger_source', 'signals_json', 'snapshot_json', 'status', 'claimed_by', 'claimed_at', 'lease_until', 'attempts', 'last_error', 'resolved_at', 'updated_at'];
     const sets = [];
     const vals = [];
     const data = { ...patch };
@@ -830,6 +830,20 @@ export class DB {
     vals.push(id);
     return this.db.prepare(`UPDATE diag_incidents SET ${sets.join(', ')} WHERE id = ?`).run(...vals)?.changes ?? 0;
   }
+  skipRecoveredDiagIncidents(t = now()) {
+    return this.db.prepare(`UPDATE diag_incidents
+      SET status = 'skipped', updated_at = ?, last_error = NULL
+      WHERE status = 'queued' AND resolved_at IS NOT NULL
+        AND trigger_source IN ('probe', 'alert', 'schedule')`).run(t).changes;
+  }
+
+  nextDiagIncident(maxAttempts = 3) {
+    return this.db.prepare(`SELECT * FROM diag_incidents
+      WHERE status = 'queued' AND attempts < ?
+        AND (resolved_at IS NULL OR trigger_source IN ('manual', 'replay'))
+      ORDER BY CASE WHEN severity = 'critical' THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1`).get(maxAttempts);
+  }
+
   reclaimExpiredDiagLeases(nowMs = now(), maxAttempts = 3) {
     const expired = this.db.prepare("SELECT id, attempts FROM diag_incidents WHERE status = 'claimed' AND lease_until IS NOT NULL AND lease_until < ?").all(nowMs);
     if (!expired.length) return 0;
@@ -851,7 +865,7 @@ export class DB {
   claimNextDiagIncident({ workerId, leaseMs = 180_000, maxAttempts = 3 } = {}) {
     const t = now();
     return this.tx(() => {
-      const next = this.db.prepare("SELECT * FROM diag_incidents WHERE status = 'queued' AND attempts < ? ORDER BY created_at ASC LIMIT 1").get(maxAttempts);
+      const next = this.nextDiagIncident(maxAttempts);
       if (!next) return null;
       const res = this.db.prepare(`UPDATE diag_incidents
         SET status = 'claimed', claimed_by = ?, claimed_at = ?, lease_until = ?, attempts = attempts + 1, updated_at = ?
