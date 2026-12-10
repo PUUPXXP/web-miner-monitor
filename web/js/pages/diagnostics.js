@@ -280,9 +280,13 @@ export function DiagnosticsPage(root) {
               danger: false,
             });
             if (!ok) return;
-            const res = await api.diagRotateWorkerToken(w.id);
-            showInstallModal(res);
-            await load();
+            try {
+              const res = await api.diagRotateWorkerToken(w.id);
+              showInstallModal(res);
+              await load();
+            } catch (error) {
+              toast(`无法显示节点接入命令：${error.message}`, 'err');
+            }
           },
         }, '轮换密钥/安装命令'),
         h('button', {
@@ -484,11 +488,14 @@ export function DiagnosticsPage(root) {
   }
 
   function showInstallModal(res) {
+    const token = res?.token || '';
     const winCmd = res?.install?.winCmd || '';
     const linuxCmd = res?.install?.linuxCmd || '';
     const body = h('div', {},
-      h('p', { style: { marginTop: 0 } }, 'Token 仅展示这一次，请立即在目标矿机 PowerShell（管理员或当前登录用户）执行以下命令安装并启动诊断节点：'),
-      h('div', { style: { fontWeight: '600', marginBottom: '4px' } }, 'Windows 一键安装命令（SR201-02 / SR201-04）'),
+      h('p', { style: { marginTop: 0 } }, '诊断节点密钥仅在这里显示一次。可保存密钥，或直接在目标矿机执行对应的安装命令。'),
+      token ? h('label', { class: 'field' }, '诊断节点密钥',
+        h('input', { class: 'input mono', readonly: true, value: token, onfocus: e => e.target.select() })) : null,
+      h('div', { style: { fontWeight: '600', marginBottom: '4px' } }, 'Windows 一键安装命令'),
       h('textarea', { class: 'textarea', rows: 4, readonly: true }, winCmd),
       h('div', { class: 'btn-row', style: { margin: '8px 0 14px' } },
         h('button', {
@@ -506,7 +513,7 @@ export function DiagnosticsPage(root) {
       title: `节点接入命令 · ${res.worker?.name || ''}`,
       wide: true,
       body,
-      footer: h('button', { class: 'btn btn-primary', onclick: close }, '我已保存，关闭'),
+      footer: h('button', { class: 'btn btn-primary', onclick: () => close() }, '我已保存，关闭'),
     });
   }
 
